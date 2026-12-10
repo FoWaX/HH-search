@@ -427,15 +427,111 @@ export interface JobTitlesAnalysis {
   grades: Array<{ label: string; count: number; percent: number }>;
 }
 
+const CYR_LEFT = '(?<![a-zа-яё0-9_])';
+const CYR_RIGHT = '(?![a-zа-яё0-9_])';
+
+const GRADE_CLEAN_RE = new RegExp(
+  `${CYR_LEFT}(?:junior\\+?|middle\\+?|senior\\+?|lead|team[\\s-]*lead|tech[\\s-]*lead|staff|principal|trainee|intern|джун[а-яё]*|мидд?л[а-яё]*|с[еи]нь[оё]р[а-яё]*|стаж[её]р[а-яё]*|младш(?:ий|ая|его|ему|им|их)|старш(?:ий|ая|его|ему|им|их)|ведущ(?:ий|ая|его|ему|им|их)|главн(?:ый|ая|ого|ому|ым|ых)|начинающ(?:ий|ая|его|ему|им|их))${CYR_RIGHT}`,
+  'gi'
+);
+
+const RUSSIAN_CITIES_PATTERN = [
+  'москв[аеуы]?',
+  'мск',
+  'санкт[\\s-]+петербург[а-яё]*',
+  'спб',
+  'питер[а-яё]*',
+  'екатеринбург[а-яё]*',
+  'екб',
+  'новосибирск[а-яё]*',
+  'нск',
+  'казан[ьи]',
+  'нижн(?:ий|ем|его)\\s+новгород[а-яё]*',
+  'самар[аеу]',
+  'краснодар[а-яё]*',
+  'ростов[\\s-]+на[\\s-]+дону',
+  'воронеж[а-яё]*',
+  'уф[аеу]',
+  'перм[ьи]',
+  'челябинск[а-яё]*',
+  'омск[а-яё]*',
+  'красноярск[а-яё]*',
+  'волгоград[а-яё]*',
+  'саратов[а-яё]*',
+  'тюмен[ьи]',
+  'тольятти',
+  'ижевск[а-яё]*',
+  'барнаул[а-яё]*',
+  'иркутск[а-яё]*',
+  'хабаровск[а-яё]*',
+  'владивосток[а-яё]*',
+  'ярославл[ьяе]',
+  'томск[а-яё]*',
+  'калининград[а-яё]*',
+  'сочи',
+  'минск[а-яё]*',
+  'алмат[аы]',
+  'астан[аеу]',
+  'ташкент[а-яё]*',
+  'тбилиси',
+  'ереван[а-яё]*',
+  'росси[яию]',
+  'рф',
+  'беларус[ьи]',
+  'казахстан[а-яё]*',
+].join('|');
+
+const NOISE_LOCATION_FORMAT_RE = new RegExp(
+  `${CYR_LEFT}(?:(?:(?:в|по|г\\.?)\\s+)?(?:${RUSSIAN_CITIES_PATTERN})|(?:в\\s+)?офис[еа]?|удаленн[а-яё]*(?:\\s+работ[а-яё]*)?|удалённ[а-яё]*(?:\\s+работ[а-яё]*)?|удаленк[аеу]|удалёнк[аеу]|дистанционн[а-яё]*(?:\\s+работ[а-яё]*)?|remote|гибрид[а-яё]*|hybrid|on[\\s-]?site|разъездн[а-яё]*|вахт[а-яё]*)${CYR_RIGHT}`,
+  'gi'
+);
+
+const GRADE_DETECTORS: Array<{ label: string; regex: RegExp }> = [
+  {
+    label: 'Junior',
+    regex: new RegExp(
+      `${CYR_LEFT}(?:junior\\+?|trainee|intern|джун[а-яё]*|стаж[её]р[а-яё]*|младш(?:ий|ая|его|ему|им|их)|начинающ(?:ий|ая|его|ему|им|их))${CYR_RIGHT}`,
+      'i'
+    ),
+  },
+  {
+    label: 'Middle',
+    regex: new RegExp(`${CYR_LEFT}(?:middle\\+?|мидд?л[а-яё]*)${CYR_RIGHT}`, 'i'),
+  },
+  {
+    label: 'Senior',
+    regex: new RegExp(
+      `${CYR_LEFT}(?:senior\\+?|с[еи]нь[оё]р[а-яё]*|старш(?:ий|ая|его|ему|им|их)|ведущ(?:ий|ая|его|ему|им|их))${CYR_RIGHT}`,
+      'i'
+    ),
+  },
+  {
+    label: 'Lead',
+    regex: new RegExp(
+      `${CYR_LEFT}(?:lead|team[\\s-]*lead|tech[\\s-]*lead|тим[\\s-]*лид[а-яё]*|руководител[а-яё]*|главн(?:ый|ая|ого|ому|ым|ых)|начальник[а-яё]*)${CYR_RIGHT}`,
+      'i'
+    ),
+  },
+];
+
 function cleanTitleForGrouping(raw: string): string {
-  return raw
+  let cleaned = raw
     .replace(/\([^)]*\)/g, ' ')
     .replace(/\[[^\]]*\]/g, ' ')
-    .replace(/\b(junior|middle|senior|lead|staff|principal|trainee|intern)\b/gi, ' ')
-    .replace(/\b(удаленно|удалённо|remote|гибрид|офис|москва|спб)\b/gi, ' ')
+    .replace(GRADE_CLEAN_RE, ' ')
+    .replace(NOISE_LOCATION_FORMAT_RE, ' ')
     .replace(/[\/|,–—-]+/g, ' ')
+    // Remove dangling city/office prepositions left after stripping location
+    .replace(new RegExp(`${CYR_LEFT}(?:г\\.?|в|по|на)\\s*$`, 'gi'), '')
+    .replace(new RegExp(`^\\s*(?:г\\.?|в)\\s+`, 'gi'), '')
     .replace(/\s+/g, ' ')
     .trim();
+
+  // Capitalize leading lowercase Russian letter left after stripping a prefix grade (e.g. "Младший аналитик" -> "Аналитик")
+  if (/^[а-яё]/.test(cleaned)) {
+    cleaned = cleaned[0].toUpperCase() + cleaned.slice(1);
+  }
+  return cleaned;
 }
 
 export function aggregateJobTitles(vacancies: VacancyRecord[]): JobTitlesAnalysis {
@@ -460,12 +556,10 @@ export function aggregateJobTitles(vacancies: VacancyRecord[]): JobTitlesAnalysi
     const rawTitle = v.title.trim();
     if (!rawTitle) continue;
 
-    // Detect grades mentioned in title
-    if (/\b(junior|джун|стажер|стажёр|младший)\b/i.test(rawTitle)) gradeCounts.Junior += 1;
-    if (/\b(middle|мидл|миддл)\b/i.test(rawTitle)) gradeCounts.Middle += 1;
-    if (/\b(senior|сеньор|синьор|старший|ведущий)\b/i.test(rawTitle)) gradeCounts.Senior += 1;
-    if (/\b(lead|тимлид|team\s*lead|руководитель|главный)\b/i.test(rawTitle)) {
-      gradeCounts.Lead += 1;
+    for (const detector of GRADE_DETECTORS) {
+      if (detector.regex.test(rawTitle)) {
+        gradeCounts[detector.label] += 1;
+      }
     }
 
     const exactKey = rawTitle.toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ');
@@ -560,7 +654,181 @@ function escapeRegExp(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function resumeContainsTerm(normalizedResume: string, term: string): boolean {
+// Language + CEFR level awareness so "Английский A1" never satisfies "Английский B2"
+const LANGUAGE_PATTERNS: Array<{ code: string; regex: RegExp }> = [
+  { code: 'en', regex: new RegExp(`${CYR_LEFT}(?:английск[а-яё]*|english)${CYR_RIGHT}`, 'gi') },
+  { code: 'de', regex: new RegExp(`${CYR_LEFT}(?:немецк[а-яё]*|german)${CYR_RIGHT}`, 'gi') },
+  { code: 'fr', regex: new RegExp(`${CYR_LEFT}(?:французск[а-яё]*|french)${CYR_RIGHT}`, 'gi') },
+  { code: 'es', regex: new RegExp(`${CYR_LEFT}(?:испанск[а-яё]*|spanish)${CYR_RIGHT}`, 'gi') },
+  { code: 'zh', regex: new RegExp(`${CYR_LEFT}(?:китайск[а-яё]*|chinese)${CYR_RIGHT}`, 'gi') },
+];
+
+const ANY_LANGUAGE_WORD_RE = new RegExp(
+  `${CYR_LEFT}(?:русск[а-яё]*|russian|английск[а-яё]*|english|немецк[а-яё]*|german|французск[а-яё]*|french|испанск[а-яё]*|spanish|китайск[а-яё]*|chinese)${CYR_RIGHT}`,
+  'i'
+);
+
+const CEFR_LEVEL_PATTERNS: Array<{ rank: number; regex: RegExp }> = [
+  { rank: 6, regex: new RegExp(`${CYR_LEFT}(?:c2|с2)${CYR_RIGHT}`, 'i') },
+  { rank: 5, regex: new RegExp(`${CYR_LEFT}(?:c1|с1)${CYR_RIGHT}`, 'i') },
+  { rank: 4, regex: new RegExp(`${CYR_LEFT}(?:b2|в2)${CYR_RIGHT}`, 'i') },
+  { rank: 3, regex: new RegExp(`${CYR_LEFT}(?:b1|в1)${CYR_RIGHT}`, 'i') },
+  { rank: 2, regex: new RegExp(`${CYR_LEFT}(?:a2|а2)${CYR_RIGHT}`, 'i') },
+  { rank: 1, regex: new RegExp(`${CYR_LEFT}(?:a1|а1)${CYR_RIGHT}`, 'i') },
+];
+
+const NAMED_LEVEL_PATTERNS: Array<{ rank: number; regex: RegExp }> = [
+  { rank: 6, regex: new RegExp(`${CYR_LEFT}(?:proficiency|native|носител[а-яё]*|родн[а-яё]*)${CYR_RIGHT}`, 'i') },
+  { rank: 5, regex: new RegExp(`${CYR_LEFT}(?:advanced|(?<!средне\\s+)продвинут[а-яё]*|свободн[а-яё]*|fluent)${CYR_RIGHT}`, 'i') },
+  { rank: 4, regex: new RegExp(`${CYR_LEFT}(?:upper\\s+intermediate|выше\\s+средн[а-яё]*|средне\\s+продвинут[а-яё]*)${CYR_RIGHT}`, 'i') },
+  { rank: 3, regex: new RegExp(`${CYR_LEFT}(?:(?<!pre\\s+)(?<!upper\\s+)intermediate|(?<!выше\\s+)(?<!ниже\\s+)средн(?:ий|его|ем|яя|юю))${CYR_RIGHT}`, 'i') },
+  { rank: 2, regex: new RegExp(`${CYR_LEFT}(?:pre\\s+intermediate|ниже\\s+средн[а-яё]*|элементарн[а-яё]*|elementary)${CYR_RIGHT}`, 'i') },
+  { rank: 1, regex: new RegExp(`${CYR_LEFT}(?:beginner|начальн[а-яё]*|базов[а-яё]*)${CYR_RIGHT}`, 'i') },
+];
+
+function detectLevelRanks(text: string): number[] {
+  const cefrRanks: number[] = [];
+  for (const lvl of CEFR_LEVEL_PATTERNS) {
+    if (lvl.regex.test(text)) {
+      cefrRanks.push(lvl.rank);
+    }
+  }
+  if (cefrRanks.length > 0) return cefrRanks;
+
+  const namedRanks: number[] = [];
+  for (const lvl of NAMED_LEVEL_PATTERNS) {
+    if (lvl.regex.test(text)) {
+      namedRanks.push(lvl.rank);
+    }
+  }
+  return namedRanks;
+}
+
+function detectHighestLevelRank(text: string): number {
+  const ranks = detectLevelRanks(text);
+  return ranks.length > 0 ? Math.max(...ranks) : 0;
+}
+
+function detectMinLevelRank(text: string): number {
+  const ranks = detectLevelRanks(text);
+  return ranks.length > 0 ? Math.min(...ranks) : 0;
+}
+
+function parseLanguageRequirement(term: string): { lang: string; minRank: number } | null {
+  const clean = term
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .replace(/[-–—/]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  for (const langSpec of LANGUAGE_PATTERNS) {
+    langSpec.regex.lastIndex = 0;
+    if (langSpec.regex.test(clean)) {
+      const minRank = detectMinLevelRank(clean);
+      return { lang: langSpec.code, minRank };
+    }
+  }
+  return null;
+}
+
+function resumeSatisfiesLanguage(
+  resumeClauses: string[],
+  langCode: string,
+  minRank: number
+): boolean {
+  const langSpec = LANGUAGE_PATTERNS.find((l) => l.code === langCode);
+  if (!langSpec) return false;
+
+  let mentionedLang = false;
+  let highestResumeRank = 0;
+
+  for (const clause of resumeClauses) {
+    langSpec.regex.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = langSpec.regex.exec(clause)) !== null) {
+      mentionedLang = true;
+
+      // Before language: only inspect since last comma/colon/pipe/slash to avoid bleeding from another language (e.g. "Русский — родной, Английский — A1")
+      const rawBefore = clause.slice(Math.max(0, match.index - 28), match.index);
+      const lastDelimIdx = Math.max(
+        rawBefore.lastIndexOf(','),
+        rawBefore.lastIndexOf(':'),
+        rawBefore.lastIndexOf('|'),
+        rawBefore.lastIndexOf('/')
+      );
+      const beforeText = lastDelimIdx >= 0 ? rawBefore.slice(lastDelimIdx + 1) : rawBefore;
+
+      // After language: inspect up to 44 chars, stopping before any other language mention
+      const rawAfter = clause.slice(match.index + match[0].length, match.index + match[0].length + 44);
+      const nextLangMatch = ANY_LANGUAGE_WORD_RE.exec(rawAfter);
+      const afterText = nextLangMatch ? rawAfter.slice(0, nextLangMatch.index) : rawAfter;
+
+      const windowText = `${beforeText} ${match[0]} ${afterText}`;
+      const rank = detectHighestLevelRank(windowText);
+      if (rank > highestResumeRank) {
+        highestResumeRank = rank;
+      }
+    }
+  }
+
+  if (!mentionedLang) return false;
+  if (minRank === 0) return true;
+  return highestResumeRank >= minRank;
+}
+
+function buildTokenPattern(word: string): string {
+  // Russian words >= 5 chars tolerate grammatical case inflections (stem + up to 3 Cyrillic letters)
+  if (/^[а-я]+$/.test(word) && word.length >= 5) {
+    const trimCount = word.length >= 7 ? 2 : 1;
+    const stem = word.slice(0, word.length - trimCount);
+    return `${escapeRegExp(stem)}[а-я]{0,${trimCount + 2}}`;
+  }
+  return escapeRegExp(word);
+}
+
+function buildBoundaryTermRegex(cleanTerm: string): RegExp {
+  const words = cleanTerm.split(' ').filter(Boolean);
+  const firstChar = cleanTerm[0] ?? '';
+  const lastChar = cleanTerm[cleanTerm.length - 1] ?? '';
+
+  // Prevent partial-word matches ("Java" in "JavaScript", "Excel" in "Excellent", "REST" in "interests", "C" in "C++"/"C#")
+  const leftGuard = /[a-zа-я0-9_]/.test(firstChar)
+    ? '(?<![a-zа-я0-9_])'
+    : '(?<![a-zа-я0-9_+.#])';
+  const rightGuard =
+    cleanTerm === 'c' || cleanTerm === 'f'
+      ? '(?![a-zа-я0-9_+#])'
+      : /[a-zа-я0-9_]/.test(lastChar)
+      ? '(?![a-zа-я0-9_])'
+      : '(?![a-zа-я0-9_+.#])';
+
+  if (words.length === 1) {
+    return new RegExp(`${leftGuard}${buildTokenPattern(words[0])}${rightGuard}`, 'i');
+  }
+
+  // Multi-word phrase: words must appear in order inside the same clause,
+  // allowing at most one short Russian preposition/conjunction (1–3 chars like "и", "в", "с", "по", "для") between them.
+  const connector = '(?:\\s+(?:(?:и|в|во|с|со|по|на|к|от|для|при)\\s+)?)';
+  const body = words.map(buildTokenPattern).join(connector);
+  return new RegExp(`${leftGuard}${body}${rightGuard}`, 'i');
+}
+
+function splitResumeIntoClauses(rawResume: string): string[] {
+  return rawResume
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .split(/[\r\n.!?;•●▪]+/)
+    .map((part) =>
+      part
+        .replace(/[-–—]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+    )
+    .filter(Boolean);
+}
+
+function resumeContainsTerm(resumeClauses: string[], term: string): boolean {
   const clean = term
     .toLowerCase()
     .replace(/ё/g, 'е')
@@ -569,38 +837,26 @@ function resumeContainsTerm(normalizedResume: string, term: string): boolean {
     .trim();
   if (!clean) return false;
 
-  // Short terms (<= 3 chars like Go, R, C, BI, QA, SQL, Git) require strict token boundaries
-  if (clean.length <= 3) {
-    const pattern = new RegExp(
-      `(^|[^a-zа-яё0-9_+.#])${escapeRegExp(clean)}(?=$|[^a-zа-яё0-9_+.#])`,
-      'i'
-    );
-    return pattern.test(normalizedResume);
+  // Special handling for languages with CEFR / named levels
+  const langReq = parseLanguageRequirement(clean);
+  if (langReq) {
+    return resumeSatisfiesLanguage(resumeClauses, langReq.lang, langReq.minRank);
   }
 
-  // Exact normalized phrase check
-  if (normalizedResume.includes(clean)) return true;
-
-  // Check also without spaces/punctuation for compound tech terms (e.g., "next js" vs "nextjs")
-  const compact = clean.replace(/[\s.]+/g, '');
-  if (compact.length >= 4 && normalizedResume.replace(/[\s.]+/g, '').includes(compact)) {
+  const strictRegex = buildBoundaryTermRegex(clean);
+  if (resumeClauses.some((clause) => strictRegex.test(clause))) {
     return true;
   }
 
-  // For multi-word Russian phrases, match stem prefixes (>= 5 chars) of each word
-  const words = clean.split(' ').filter((w) => w.length >= 3);
-  if (words.length >= 2) {
-    return words.every((w) => {
-      const stem = w.length >= 6 ? w.slice(0, w.length - 2) : w;
-      return normalizedResume.includes(stem);
-    });
-  }
-
-  // Single Russian word inflection tolerance (trim last 1–2 chars if word >= 6 chars)
-  if (/[а-я]/.test(clean) && clean.length >= 6) {
-    const stem = clean.slice(0, clean.length - 2);
-    const stemPattern = new RegExp(`(^|[^а-яё])${escapeRegExp(stem)}`, 'i');
-    return stemPattern.test(normalizedResume);
+  // Also check dot-less / space-less form for compound tech names (e.g., "next.js" <-> "nextjs")
+  if (/^[a-z0-9.\s]+$/.test(clean) && /[.\s]/.test(clean)) {
+    const compact = clean.replace(/[.\s]+/g, '');
+    if (compact.length >= 4) {
+      const compactRegex = new RegExp(`(?<![a-z0-9_])${escapeRegExp(compact)}(?![a-z0-9_])`, 'i');
+      if (resumeClauses.some((clause) => compactRegex.test(clause))) {
+        return true;
+      }
+    }
   }
 
   return false;
@@ -692,11 +948,8 @@ export function compareResumeWithMarket(
   ingest(textStats, 'text');
   ingest(tagStats, 'tags');
 
-  const normalizedResume = resumeText
-    .toLowerCase()
-    .replace(/ё/g, 'е')
-    .replace(/[-–—]+/g, ' ')
-    .replace(/\s+/g, ' ');
+  const resumeClauses = splitResumeIntoClauses(resumeText);
+  const hasResume = resumeClauses.length > 0;
 
   const matched: ResumeSkillCheckItem[] = [];
   const missing: ResumeSkillCheckItem[] = [];
@@ -705,11 +958,16 @@ export function compareResumeWithMarket(
     const count = entry.vacancyIds.size;
     if (count < minCount) continue;
 
-    const isMatched =
-      normalizedResume.trim().length > 0 &&
-      Array.from(entry.candidateSpellings).some((spelling) =>
-        resumeContainsTerm(normalizedResume, spelling)
-      );
+    // If the canonical label itself has a language level requirement (e.g. "Английский B2"),
+    // enforce the language level requirement rather than matching a generic levelless alias.
+    const primaryLangReq = parseLanguageRequirement(entry.label);
+    const isMatched = hasResume
+      ? primaryLangReq && primaryLangReq.minRank > 0
+        ? resumeSatisfiesLanguage(resumeClauses, primaryLangReq.lang, primaryLangReq.minRank)
+        : Array.from(entry.candidateSpellings).some((spelling) =>
+            resumeContainsTerm(resumeClauses, spelling)
+          )
+      : false;
 
     const item: ResumeSkillCheckItem = {
       normalized,
@@ -732,7 +990,6 @@ export function compareResumeWithMarket(
   }
 
   const sortByImportance = (a: ResumeSkillCheckItem, b: ResumeSkillCheckItem) => {
-    // Required skills with high vacancy frequency surface first
     if (b.requiredCount !== a.requiredCount) return b.requiredCount - a.requiredCount;
     if (b.count !== a.count) return b.count - a.count;
     return a.label.localeCompare(b.label, 'ru');
