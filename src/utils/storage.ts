@@ -1,7 +1,9 @@
-import type { AnalysisSession } from '../types';
+import type { AnalysisSession, SynonymRule } from '../types';
 
 const SESSIONS_KEY = 'vakansiyascan_sessions_v1';
 const STOPWORDS_KEY = 'vakansiyascan_stopwords_v1';
+const SYNONYMS_KEY = 'vakansiyascan_synonyms_v1';
+const RESUME_KEY = 'vakansiyascan_resume_draft_v1';
 const MAX_SESSIONS = 10;
 
 export function loadSessions(): AnalysisSession[] {
@@ -20,7 +22,6 @@ export function saveSessions(sessions: AnalysisSession[]): void {
   try {
     localStorage.setItem(SESSIONS_KEY, JSON.stringify(trimmed));
   } catch {
-    // If quota exceeded, keep fewer recent sessions
     try {
       localStorage.setItem(SESSIONS_KEY, JSON.stringify(trimmed.slice(0, 3)));
     } catch {
@@ -43,6 +44,48 @@ export function loadStopWords(): string[] {
 export function saveStopWords(words: string[]): void {
   try {
     localStorage.setItem(STOPWORDS_KEY, JSON.stringify(Array.from(new Set(words))));
+  } catch {
+    // Ignore storage error
+  }
+}
+
+export function loadSynonymRules(): SynonymRule[] {
+  try {
+    const raw = localStorage.getItem(SYNONYMS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (r): r is SynonymRule =>
+        Boolean(r) &&
+        typeof r.id === 'string' &&
+        typeof r.canonical === 'string' &&
+        Array.isArray(r.aliases)
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function saveSynonymRules(rules: SynonymRule[]): void {
+  try {
+    localStorage.setItem(SYNONYMS_KEY, JSON.stringify(rules));
+  } catch {
+    // Ignore storage error
+  }
+}
+
+export function loadResumeDraft(): string {
+  try {
+    return localStorage.getItem(RESUME_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveResumeDraft(text: string): void {
+  try {
+    localStorage.setItem(RESUME_KEY, text.slice(0, 40_000));
   } catch {
     // Ignore storage error
   }

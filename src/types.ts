@@ -2,6 +2,16 @@ export type VacancySource = 'search' | 'url' | 'similar' | 'manual';
 
 export type VacancyAiStatus = 'ok' | 'empty' | 'failed';
 
+export type SkillCategory = 'tech' | 'tasks' | 'domain' | 'soft';
+
+export type SkillPriority = 'required' | 'plus';
+
+export interface ExtractedSkillItem {
+  term: string;
+  category: SkillCategory;
+  priority: SkillPriority;
+}
+
 export interface VacancyRecord {
   id: string;
   title: string;
@@ -17,6 +27,7 @@ export interface VacancyRecord {
   descriptionText: string;
   hhTags: string[];
   extractedKeywords: string[];
+  extractedSkillItems?: ExtractedSkillItem[];
   aiStatus?: VacancyAiStatus;
   aiError?: string;
 }
@@ -65,6 +76,11 @@ export type CollectStreamEvent =
       message: string;
     }
   | {
+      type: 'partial';
+      vacancies: VacancyRecord[];
+      warnings: string[];
+    }
+  | {
       type: 'complete';
       vacancies: VacancyRecord[];
       warnings: string[];
@@ -89,6 +105,16 @@ export interface SkillStat {
   count: number;
   percent: number;
   vacancyIds: string[];
+  requiredCount: number;
+  plusCount: number;
+  primaryCategory?: SkillCategory;
+  mergedAliases?: string[];
+}
+
+export interface SynonymRule {
+  id: string;
+  canonical: string;
+  aliases: string[];
 }
 
 export interface AnalysisSession {
@@ -100,4 +126,4 @@ export interface AnalysisSession {
   warnings: string[];
 }
 
-export type WorkspaceTab = 'summary' | 'vacancies' | 'comparison';
+export type WorkspaceTab = 'summary' | 'vacancies' | 'comparison' | 'resume';

@@ -103,6 +103,7 @@ export async function analyzeManualVacancies(
 
 export interface RetryAiResponse {
   keywordsById: Record<string, string[]>;
+  skillsById: Record<string, import('../types').ExtractedSkillItem[]>;
   failedIds: Record<string, string>;
   emptyIds: string[];
   cachedCount?: number;
@@ -127,6 +128,7 @@ export async function retryAiExtraction(
 
   return {
     keywordsById: data.keywordsById ?? {},
+    skillsById: data.skillsById ?? {},
     failedIds: data.failedIds ?? {},
     emptyIds: data.emptyIds ?? [],
     cachedCount: data.cachedCount ?? 0,
@@ -136,7 +138,12 @@ export async function retryAiExtraction(
 export async function streamRetryAiExtraction(
   vacancies: Array<{ id: string; title: string; descriptionText: string }>,
   onProgress: (info: { message: string; current: number; total: number }) => void,
-  signal: AbortSignal
+  signal: AbortSignal,
+  onPartial?: (partial: {
+    keywordsById: Record<string, string[]>;
+    skillsById: Record<string, import('../types').ExtractedSkillItem[]>;
+    failedIds: Record<string, string>;
+  }) => void
 ): Promise<RetryAiResponse> {
   const res = await fetch('/api/analyze/extract-stream', {
     method: 'POST',
@@ -185,11 +192,26 @@ export async function streamRetryAiExtraction(
             current: Number(event.current ?? 0),
             total: Number(event.total ?? 1),
           });
+        } else if (event.type === 'partial') {
+          onPartial?.({
+            keywordsById: (event.keywordsById as Record<string, string[]>) ?? {},
+            skillsById:
+              (event.skillsById as Record<
+                string,
+                import('../types').ExtractedSkillItem[]
+              >) ?? {},
+            failedIds: (event.failedIds as Record<string, string>) ?? {},
+          });
         } else if (event.type === 'error') {
           throw new Error(String(event.message ?? 'Ошибка повторного ИИ-разбора.'));
         } else if (event.type === 'complete') {
           finalResult = {
             keywordsById: (event.keywordsById as Record<string, string[]>) ?? {},
+            skillsById:
+              (event.skillsById as Record<
+                string,
+                import('../types').ExtractedSkillItem[]
+              >) ?? {},
             failedIds: (event.failedIds as Record<string, string>) ?? {},
             emptyIds: (event.emptyIds as string[]) ?? [],
             cachedCount: Number(event.cachedCount ?? 0),

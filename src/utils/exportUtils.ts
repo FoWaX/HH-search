@@ -1,6 +1,6 @@
 import writeXlsxFile, { type Row } from 'write-excel-file/browser';
 import type { SkillStat, VacancyRecord } from '../types';
-import { sourceLabelRu } from './analytics';
+import { aggregateJobTitles, categoryLabelRu, sourceLabelRu } from './analytics';
 
 function sanitizeFileSlug(label: string): string {
   const slug = label
@@ -29,12 +29,15 @@ export async function exportToXlsx(
 ): Promise<void> {
   const maxRows = Math.max(textStats.length, tagStats.length);
 
-  // Sheet 1: Full 2-column summary with frequencies
+  // Sheet 1: Full 2-column summary with categories, required/plus split & frequencies
   const summaryData: Row[] = [
     headerRow([
       '№',
       'Ключевые слова из текста (Столбец 1)',
+      'Группа',
       'Упоминаний (текст)',
+      'Обязательно',
+      'Будет плюсом',
       '% вакансий (текст)',
       'Теги навыков hh.ru (Столбец 2)',
       'Упоминаний (теги)',
@@ -48,7 +51,10 @@ export async function exportToXlsx(
     summaryData.push([
       { type: Number, value: i + 1 },
       { type: String, value: kw ? kw.label : '' },
+      { type: String, value: kw ? categoryLabelRu(kw.primaryCategory) : '' },
       kw ? { type: Number, value: kw.count } : { type: String, value: '' },
+      kw ? { type: Number, value: kw.requiredCount } : { type: String, value: '' },
+      kw ? { type: Number, value: kw.plusCount } : { type: String, value: '' },
       { type: String, value: kw ? `${kw.percent}%` : '' },
       { type: String, value: tag ? tag.label : '' },
       tag ? { type: Number, value: tag.count } : { type: String, value: '' },
@@ -99,6 +105,27 @@ export async function exportToXlsx(
     ]);
   });
 
+  // Sheet 4: Job Titles for Resume Header selection
+  const titlesAnalysis = aggregateJobTitles(vacancies);
+  const titlesData: Row[] = [
+    headerRow([
+      '№',
+      'Основное название должности',
+      'Вакансий',
+      '% выборки',
+      'Точные варианты с hh.ru',
+    ]),
+  ];
+  titlesAnalysis.cleanedTitles.forEach((item, idx) => {
+    titlesData.push([
+      { type: Number, value: idx + 1 },
+      { type: String, value: item.title },
+      { type: Number, value: item.count },
+      { type: String, value: `${item.percent}%` },
+      { type: String, value: item.variants.join(' | ') },
+    ]);
+  });
+
   await writeXlsxFile([
     {
       sheet: 'Сводка с частотой',
@@ -106,12 +133,15 @@ export async function exportToXlsx(
       stickyRowsCount: 1,
       columns: [
         { width: 6 },
-        { width: 38 },
-        { width: 18 },
-        { width: 18 },
-        { width: 38 },
-        { width: 18 },
-        { width: 18 },
+        { width: 36 },
+        { width: 20 },
+        { width: 16 },
+        { width: 14 },
+        { width: 14 },
+        { width: 16 },
+        { width: 36 },
+        { width: 16 },
+        { width: 16 },
       ],
     },
     {
@@ -138,6 +168,18 @@ export async function exportToXlsx(
         { width: 38 },
       ],
     },
+    {
+      sheet: 'Названия должностей',
+      data: titlesData,
+      stickyRowsCount: 1,
+      columns: [
+        { width: 6 },
+        { width: 38 },
+        { width: 12 },
+        { width: 12 },
+        { width: 64 },
+      ],
+    },
   ]).toFile(`${sanitizeFileSlug(sessionLabel)}.xlsx`);
 }
 
@@ -157,7 +199,10 @@ export function exportToCsv(
   const maxRows = Math.max(textStats.length, tagStats.length);
   const header = [
     'Ключевые слова из текста',
+    'Группа',
     'Упоминаний (текст)',
+    'Обязательно',
+    'Будет плюсом',
     '% вакансий (текст)',
     'Теги навыков hh.ru',
     'Упоминаний (теги)',
@@ -171,7 +216,10 @@ export function exportToCsv(
     lines.push(
       [
         kw ? kw.label : '',
+        kw ? categoryLabelRu(kw.primaryCategory) : '',
         kw ? kw.count : '',
+        kw ? kw.requiredCount : '',
+        kw ? kw.plusCount : '',
         kw ? `${kw.percent}%` : '',
         tag ? tag.label : '',
         tag ? tag.count : '',
@@ -182,7 +230,6 @@ export function exportToCsv(
     );
   }
 
-  // UTF-8 BOM ensures Russian Excel opens Cyrillic cleanly without mojibake
   const csvContent = `\uFEFF${lines.join('\r\n')}`;
   const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
@@ -207,7 +254,10 @@ export function buildClipboardTsv(
     lines.push(
       [
         'Ключевые слова из текста',
+        'Группа',
         'Упоминаний (текст)',
+        'Обязательно',
+        'Плюс',
         '% (текст)',
         'Теги навыков hh.ru',
         'Упоминаний (теги)',
@@ -220,7 +270,10 @@ export function buildClipboardTsv(
       lines.push(
         [
           kw ? kw.label : '',
+          kw ? categoryLabelRu(kw.primaryCategory) : '',
           kw ? String(kw.count) : '',
+          kw ? String(kw.requiredCount) : '',
+          kw ? String(kw.plusCount) : '',
           kw ? `${kw.percent}%` : '',
           tag ? tag.label : '',
           tag ? String(tag.count) : '',

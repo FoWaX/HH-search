@@ -14,6 +14,7 @@ const TABS: Array<{ id: WorkspaceTab; label: string }> = [
   { id: 'summary', label: 'Сводная таблица' },
   { id: 'vacancies', label: 'По вакансиям' },
   { id: 'comparison', label: 'Пересечения' },
+  { id: 'resume', label: 'Резюме и заголовки' },
 ];
 
 export function TopHeader({

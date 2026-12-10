@@ -6,6 +6,7 @@ import {
   EyeOff,
   FileSpreadsheet,
   Info,
+  Merge,
   RefreshCw,
   RotateCcw,
   Search,
@@ -15,13 +16,18 @@ import type {
   AnalysisSession,
   AreaOption,
   CollectRequest,
+  ExtractedSkillItem,
   ManualVacancyInput,
+  SkillCategory,
+  SkillPriority,
   SkillStat,
+  SynonymRule,
   VacancyRecord,
   WorkspaceTab,
 } from './types';
 import {
   aggregateSkills,
+  buildCustomAliasLookup,
   computeSkillComparison,
   normalizeSkillKey,
 } from './utils/analytics';
@@ -33,10 +39,14 @@ import {
 } from './utils/api';
 import { buildClipboardTsv, exportToCsv, exportToXlsx } from './utils/exportUtils';
 import {
+  loadResumeDraft,
   loadSessions,
   loadStopWords,
+  loadSynonymRules,
+  saveResumeDraft,
   saveSessions,
   saveStopWords,
+  saveSynonymRules,
 } from './utils/storage';
 import { TopHeader } from './components/TopHeader';
 import {
@@ -46,6 +56,7 @@ import {
 import { SummaryTwoColumnTable } from './components/SummaryTwoColumnTable';
 import { VacanciesTable } from './components/VacanciesTable';
 import { ComparisonView } from './components/ComparisonView';
+import { ResumeAnalysisView } from './components/ResumeAnalysisView';
 import {
   SkillContextDrawer,
   type SelectedSkillContext,
@@ -66,11 +77,39 @@ const QUICK_EXAMPLES = [
   { query: 'Менеджер проектов IT', areaIds: ['1', '2'], label: 'Менеджер проектов · Москва и СПб' },
 ];
 
+const CATEGORY_FILTER_OPTIONS: Array<{ id: 'all' | SkillCategory; label: string }> = [
+  { id: 'all', label: 'Все группы' },
+  { id: 'tech', label: 'Технологии' },
+  { id: 'tasks', label: 'Рабочие задачи' },
+  { id: 'domain', label: 'Предметная область' },
+  { id: 'soft', label: 'Личные качества' },
+];
+
+const PRIORITY_FILTER_OPTIONS: Array<{ id: 'all' | SkillPriority; label: string }> = [
+  { id: 'all', label: 'Любая важность' },
+  { id: 'required', label: 'Обязательно' },
+  { id: 'plus', label: 'Будет плюсом' },
+];
+
 interface ProgressState {
   stage: 'search' | 'details' | 'similar' | 'ai';
   message: string;
   current: number;
   total: number;
+}
+
+interface PendingPartialSession {
+  label: string;
+  mode: 'search' | 'urls';
+  vacancies: VacancyRecord[];
+  warnings: string[];
+}
+
+interface PendingRetryPartial {
+  sessionId: string;
+  keywordsById: Record<string, string[]>;
+  skillsById: Record<string, ExtractedSkillItem[]>;
+  failedIds: Record<string, string>;
 }
 
 export default function App() {
@@ -89,7 +128,7 @@ export default function App() {
   const [similarPerVacancy, setSimilarPerVacancy] = useState(3);
   const [urlsText, setUrlsText] = useState('');
 
-  // Sessions & persisted stop-words
+  // Sessions, persisted stop-words, custom synonyms & resume draft
   const [sessions, setSessions] = useState<AnalysisSession[]>(() => loadSessions());
   const [activeSessionId, setActiveSessionId] = useState<string | null>(() => {
     const existing = loadSessions();
@@ -97,10 +136,15 @@ export default function App() {
   });
   const [stopWordsList, setStopWordsList] = useState<string[]>(() => loadStopWords());
   const [showStopWordsPanel, setShowStopWordsPanel] = useState(false);
+  const [synonymRules, setSynonymRules] = useState<SynonymRule[]>(() => loadSynonymRules());
+  const [showSynonymsPanel, setShowSynonymsPanel] = useState(false);
+  const [resumeText, setResumeText] = useState<string>(() => loadResumeDraft());
 
   // Workspace filtering & export scope (exports default to all collected data)
   const [tableSearch, setTableSearch] = useState('');
   const [minCount, setMinCount] = useState<number>(1);
+  const [categoryFilter, setCategoryFilter] = useState<'all' | SkillCategory>('all');
+  const [priorityFilter, setPriorityFilter] = useState<'all' | SkillPriority>('all');
   const [exportScope, setExportScope] = useState<'all' | 'filtered'>('all');
   const [selectedSkill, setSelectedSkill] = useState<SelectedSkillContext | null>(null);
 
@@ -110,7 +154,10 @@ export default function App() {
   const [progress, setProgress] = useState<ProgressState | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
   const abortRef = useRef<AbortController | null>(null);
+  const latestPartialRef = useRef<PendingPartialSession | null>(null);
+  const latestRetryPartialRef = useRef<PendingRetryPartial | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -136,11 +183,19 @@ export default function App() {
     saveStopWords(stopWordsList);
   }, [stopWordsList]);
 
+  useEffect(() => {
+    saveSynonymRules(synonymRules);
+  }, [synonymRules]);
+
+  useEffect(() => {
+    saveResumeDraft(resumeText);
+  }, [resumeText]);
+
   const showToast = (msg: string) => {
     setToastMessage(msg);
     window.setTimeout(() => {
       setToastMessage((prev) => (prev === msg ? null : prev));
-    }, 3000);
+    }, 3200);
   };
 
   const activeSession = useMemo(
@@ -151,32 +206,53 @@ export default function App() {
   const vacancies = activeSession?.vacancies ?? [];
 
   const stopWordsSet = useMemo(() => new Set(stopWordsList), [stopWordsList]);
-
   const emptyStopWords = useMemo(() => new Set<string>(), []);
+  const customAliasLookup = useMemo(
+    () => buildCustomAliasLookup(synonymRules),
+    [synonymRules]
+  );
 
   // Unfiltered full dataset stats (used for exports by default so screen filters never truncate output)
   const allTextStats = useMemo(
-    () => aggregateSkills(vacancies, 'extractedKeywords', emptyStopWords, 1, ''),
-    [vacancies, emptyStopWords]
+    () =>
+      aggregateSkills(vacancies, 'extractedKeywords', emptyStopWords, 1, '', {
+        synonymRules,
+      }),
+    [vacancies, emptyStopWords, synonymRules]
   );
 
   const allTagStats = useMemo(
-    () => aggregateSkills(vacancies, 'hhTags', emptyStopWords, 1, ''),
-    [vacancies, emptyStopWords]
+    () =>
+      aggregateSkills(vacancies, 'hhTags', emptyStopWords, 1, '', {
+        synonymRules,
+      }),
+    [vacancies, emptyStopWords, synonymRules]
   );
 
   const textStats = useMemo(
-    () => aggregateSkills(vacancies, 'extractedKeywords', stopWordsSet, minCount, tableSearch),
-    [vacancies, stopWordsSet, minCount, tableSearch]
+    () =>
+      aggregateSkills(vacancies, 'extractedKeywords', stopWordsSet, minCount, tableSearch, {
+        categoryFilter,
+        priorityFilter,
+        synonymRules,
+      }),
+    [vacancies, stopWordsSet, minCount, tableSearch, categoryFilter, priorityFilter, synonymRules]
   );
 
   const tagStats = useMemo(
-    () => aggregateSkills(vacancies, 'hhTags', stopWordsSet, minCount, tableSearch),
-    [vacancies, stopWordsSet, minCount, tableSearch]
+    () =>
+      aggregateSkills(vacancies, 'hhTags', stopWordsSet, minCount, tableSearch, {
+        synonymRules,
+      }),
+    [vacancies, stopWordsSet, minCount, tableSearch, synonymRules]
   );
 
   const hasActiveFilters =
-    tableSearch.trim() !== '' || minCount > 1 || stopWordsList.length > 0;
+    tableSearch.trim() !== '' ||
+    minCount > 1 ||
+    stopWordsList.length > 0 ||
+    categoryFilter !== 'all' ||
+    priorityFilter !== 'all';
 
   const exportTextStats =
     exportScope === 'filtered' && hasActiveFilters ? textStats : allTextStats;
@@ -217,17 +293,97 @@ export default function App() {
     return { primary, similar, manual };
   }, [vacancies]);
 
+  const commitPartialSessionIfAny = (reasonText: string): boolean => {
+    const partial = latestPartialRef.current;
+    if (!partial || partial.vacancies.length === 0) return false;
+
+    const finalizedVacancies: VacancyRecord[] = partial.vacancies.map((v) => {
+      if (v.aiStatus) return v;
+      if (v.extractedKeywords.length > 0) {
+        return { ...v, aiStatus: 'ok' };
+      }
+      return {
+        ...v,
+        aiStatus: 'failed',
+        aiError: 'Остановлено до завершения ИИ-разбора',
+      };
+    });
+
+    const analyzedCount = finalizedVacancies.filter((v) => v.aiStatus === 'ok').length;
+    const warnings = [
+      ...partial.warnings,
+      `${reasonText} Сохранено ${finalizedVacancies.length} скачанных вакансий (ИИ успел разобрать ${analyzedCount}). Остальные можно доразбирать кнопкой «Повторить ИИ-разбор».`,
+    ];
+
+    const newSession: AnalysisSession = {
+      id: `sess-${Date.now()}`,
+      createdAt: new Date().toISOString(),
+      label: `${partial.label} (частично)`,
+      mode: partial.mode,
+      vacancies: finalizedVacancies,
+      warnings,
+    };
+
+    latestPartialRef.current = null;
+    setSessions((prev) => [newSession, ...prev].slice(0, 10));
+    setActiveSessionId(newSession.id);
+    setActiveTab('summary');
+    setMinCount(1);
+    setTableSearch('');
+    setCategoryFilter('all');
+    setPriorityFilter('all');
+    return true;
+  };
+
+  const commitPartialRetryIfAny = (): number => {
+    const partial = latestRetryPartialRef.current;
+    if (!partial) return 0;
+
+    const resolvedIds = Object.keys(partial.keywordsById).filter(
+      (id) => (partial.keywordsById[id]?.length ?? 0) > 0
+    );
+    if (resolvedIds.length === 0) return 0;
+
+    let applied = 0;
+    setSessions((prev) =>
+      prev.map((s) => {
+        if (s.id !== partial.sessionId) return s;
+        const updated = s.vacancies.map((v) => {
+          const kw = partial.keywordsById[v.id];
+          const skills = partial.skillsById[v.id];
+          if (kw && kw.length > 0) {
+            applied += 1;
+            return {
+              ...v,
+              extractedKeywords: kw,
+              extractedSkillItems: skills,
+              aiStatus: 'ok' as const,
+              aiError: undefined,
+            };
+          }
+          return v;
+        });
+        return { ...s, vacancies: updated };
+      })
+    );
+
+    latestRetryPartialRef.current = null;
+    return applied;
+  };
+
   const handleStartCollect = async (req: CollectRequest) => {
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    latestPartialRef.current = null;
+    latestRetryPartialRef.current = null;
 
     setIsRunning(true);
     setErrorBanner(null);
     setSelectedSkill(null);
     setProgress({
       stage: 'search',
-      message: 'Подключение к API hh.ru…',
+      message: 'Подключение к hh.ru…',
       current: 0,
       total: req.limit,
     });
@@ -261,9 +417,17 @@ export default function App() {
             });
           } else if (event.type === 'warning') {
             liveWarnings.push(event.message);
+          } else if (event.type === 'partial') {
+            latestPartialRef.current = {
+              label: sessionLabel,
+              mode: req.mode,
+              vacancies: event.vacancies,
+              warnings: event.warnings.length > 0 ? event.warnings : [...liveWarnings],
+            };
           } else if (event.type === 'error') {
             setErrorBanner(event.message);
           } else if (event.type === 'complete') {
+            latestPartialRef.current = null;
             const newSession: AnalysisSession = {
               id: `sess-${Date.now()}`,
               createdAt: new Date().toISOString(),
@@ -277,6 +441,8 @@ export default function App() {
             setActiveTab('summary');
             setMinCount(1);
             setTableSearch('');
+            setCategoryFilter('all');
+            setPriorityFilter('all');
             showToast(`Собрано и проанализировано вакансий: ${event.vacancies.length}`);
           }
         },
@@ -284,9 +450,14 @@ export default function App() {
       );
     } catch (err) {
       if ((err as Error)?.name !== 'AbortError') {
-        setErrorBanner(
-          err instanceof Error ? err.message : 'Не удалось завершить сбор данных.'
-        );
+        const savedPartial = commitPartialSessionIfAny('Связь с сервером прервалась.');
+        if (savedPartial) {
+          showToast('Связь прервалась — уже собранные вакансии сохранены');
+        } else {
+          setErrorBanner(
+            err instanceof Error ? err.message : 'Не удалось завершить сбор данных.'
+          );
+        }
       }
     } finally {
       setIsRunning(false);
@@ -296,10 +467,21 @@ export default function App() {
   };
 
   const handleCancelCollect = () => {
+    const savedPartial = commitPartialSessionIfAny('Сбор остановлен вручную.');
+    const savedRetryCount = savedPartial ? 0 : commitPartialRetryIfAny();
+
     abortRef.current?.abort();
     setIsRunning(false);
+    setIsRetryingAi(false);
     setProgress(null);
-    showToast('Сбор остановлен');
+
+    if (savedPartial) {
+      showToast('Сбор остановлен — уже скачанные вакансии и готовые пакеты ИИ сохранены');
+    } else if (savedRetryCount > 0) {
+      showToast(`Разбор остановлен — сохранены результаты для ${savedRetryCount} вак.`);
+    } else {
+      showToast('Сбор остановлен');
+    }
   };
 
   const handleSubmitManual = async (
@@ -386,11 +568,72 @@ export default function App() {
     setStopWordsList((prev) => prev.filter((w) => w !== normalized));
   };
 
+  const handleMergeSynonyms = (canonicalLabel: string, aliases: string[]) => {
+    const cleanCanonical = canonicalLabel.trim();
+    if (!cleanCanonical || aliases.length < 2) return;
+    const uniqueAliases = Array.from(
+      new Set([...aliases.map((a) => a.trim()).filter(Boolean), cleanCanonical])
+    );
+
+    setSynonymRules((prev) => {
+      const canonicalNorm = normalizeSkillKey(cleanCanonical);
+      // Merge into an existing rule if any alias overlaps
+      const overlapping: SynonymRule[] = [];
+      const untouched: SynonymRule[] = [];
+      const newAliasKeys = new Set(uniqueAliases.map((a) => normalizeSkillKey(a)));
+
+      for (const rule of prev) {
+        const ruleKeys = [
+          normalizeSkillKey(rule.canonical),
+          ...rule.aliases.map((a) => normalizeSkillKey(a)),
+        ];
+        if (
+          ruleKeys.includes(canonicalNorm) ||
+          ruleKeys.some((k) => newAliasKeys.has(k))
+        ) {
+          overlapping.push(rule);
+        } else {
+          untouched.push(rule);
+        }
+      }
+
+      const mergedAliases = Array.from(
+        new Set([
+          ...uniqueAliases,
+          ...overlapping.flatMap((r) => [r.canonical, ...r.aliases]),
+        ])
+      );
+
+      const newRule: SynonymRule = {
+        id: `syn-${Date.now()}`,
+        canonical: cleanCanonical,
+        aliases: mergedAliases,
+      };
+      return [newRule, ...untouched];
+    });
+
+    showToast(`Синонимы объединены в «${cleanCanonical}»`);
+  };
+
+  const handleRemoveSynonymRule = (id: string) => {
+    setSynonymRules((prev) => prev.filter((r) => r.id !== id));
+    showToast('Объединение синонимов отменено');
+  };
+
   const handleRetryAiExtraction = async () => {
     if (!activeSession || aiIssueStats.total === 0 || isRetryingAi || isRunning) return;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    latestPartialRef.current = null;
+    latestRetryPartialRef.current = {
+      sessionId: activeSession.id,
+      keywordsById: {},
+      skillsById: {},
+      failedIds: {},
+    };
+
+    const targetSessionId = activeSession.id;
 
     setIsRetryingAi(true);
     setIsRunning(true);
@@ -417,11 +660,19 @@ export default function App() {
             total: info.total,
           });
         },
-        controller.signal
+        controller.signal,
+        (partial) => {
+          latestRetryPartialRef.current = {
+            sessionId: targetSessionId,
+            keywordsById: partial.keywordsById,
+            skillsById: partial.skillsById,
+            failedIds: partial.failedIds,
+          };
+        }
       );
 
+      latestRetryPartialRef.current = null;
       let resolvedCount = 0;
-      const targetSessionId = activeSession.id;
 
       setSessions((prev) =>
         prev.map((s) => {
@@ -430,6 +681,7 @@ export default function App() {
           const updatedVacancies = s.vacancies.map((v) => {
             if (v.aiStatus !== 'failed' && v.aiStatus !== 'empty') return v;
             const keywords = result.keywordsById[v.id] ?? [];
+            const skillItems = result.skillsById[v.id] ?? [];
             const failMsg = result.failedIds[v.id];
 
             if (keywords.length > 0) {
@@ -437,6 +689,7 @@ export default function App() {
               return {
                 ...v,
                 extractedKeywords: keywords,
+                extractedSkillItems: skillItems,
                 aiStatus: 'ok' as const,
                 aiError: undefined,
               };
@@ -445,6 +698,7 @@ export default function App() {
               return {
                 ...v,
                 extractedKeywords: [],
+                extractedSkillItems: [],
                 aiStatus: 'failed' as const,
                 aiError: failMsg,
               };
@@ -452,6 +706,7 @@ export default function App() {
             return {
               ...v,
               extractedKeywords: [],
+              extractedSkillItems: [],
               aiStatus: 'empty' as const,
               aiError: undefined,
             };
@@ -496,15 +751,21 @@ export default function App() {
       }
     } catch (err) {
       if ((err as Error)?.name !== 'AbortError') {
-        setErrorBanner(
-          err instanceof Error ? err.message : 'Не удалось повторить ИИ-разбор.'
-        );
+        const savedCount = commitPartialRetryIfAny();
+        if (savedCount > 0) {
+          showToast(`Связь прервалась — сохранены готовые результаты (${savedCount} вак.)`);
+        } else {
+          setErrorBanner(
+            err instanceof Error ? err.message : 'Не удалось повторить ИИ-разбор.'
+          );
+        }
       }
     } finally {
       setIsRetryingAi(false);
       setIsRunning(false);
       setProgress(null);
       abortRef.current = null;
+      latestRetryPartialRef.current = null;
     }
   };
 
@@ -550,7 +811,7 @@ export default function App() {
   const handleSelectTermSimple = (label: string, column: 'text' | 'tags') => {
     setSelectedSkill({
       label,
-      normalized: normalizeSkillKey(label),
+      normalized: normalizeSkillKey(label, customAliasLookup),
       column,
     });
   };
@@ -589,11 +850,12 @@ export default function App() {
 
       {/* Mobile tab strip */}
       <div className="md:hidden bg-white border-b border-[#E2E8F0] px-4 py-2 flex items-center gap-2 overflow-x-auto">
-        {(['summary', 'vacancies', 'comparison'] as WorkspaceTab[]).map((tab) => {
+        {(['summary', 'vacancies', 'comparison', 'resume'] as WorkspaceTab[]).map((tab) => {
           const labels: Record<WorkspaceTab, string> = {
             summary: 'Сводная таблица',
             vacancies: `По вакансиям (${vacancies.length})`,
             comparison: 'Пересечения',
+            resume: 'Резюме и заголовки',
           };
           return (
             <button
@@ -785,10 +1047,10 @@ export default function App() {
               <section className="bg-white border border-[#E2E8F0] rounded-lg p-8 lg:p-10">
                 <div className="max-w-2xl">
                   <h1 className="font-display text-2xl lg:text-3xl font-bold tracking-tight text-[#0F172A] [text-wrap:balance]">
-                    Разбор ключевых навыков и тегов вакансий hh.ru
+                    Разбор ключевых навыков, тегов и требований hh.ru
                   </h1>
                   <p className="mt-3 text-sm text-[#475569] leading-relaxed">
-                    Задайте поисковый запрос или вставьте ссылки на интересные вакансии в левой панели. Приложение соберёт сами позиции и похожие предложения, выделит ключевые слова из описаний в первый столбец, соберёт все официальные теги hh.ru во второй и подготовит таблицу для Excel.
+                    Задайте поисковый запрос или вставьте ссылки на вакансии в левой панели. Приложение соберёт сами позиции и похожие предложения, разложит слова по группам и важности («обязательно» / «плюс»), соберёт теги hh.ru, подберёт заголовки резюме и сравнит выборку с вашим резюме.
                   </p>
                 </div>
 
@@ -799,25 +1061,25 @@ export default function App() {
                       Сбор с hh.ru + похожие
                     </h2>
                     <p className="mt-1.5 text-xs text-[#475569] leading-relaxed">
-                      Поиск по названию, городу и опыту либо загрузка по прямым ссылкам с автоматическим добором похожих вакансий.
+                      Поиск по названию, городам и опыту либо загрузка по ссылкам с добором похожих вакансий. При остановке или капче всё уже собранное сохраняется.
                     </p>
                   </div>
                   <div>
                     <div className="font-mono text-xs text-[#64748B]">02</div>
                     <h2 className="font-display text-sm font-bold text-[#0F172A] mt-1">
-                      Два чистых столбца
+                      Группы, важность и синонимы
                     </h2>
                     <p className="mt-1.5 text-xs text-[#475569] leading-relaxed">
-                      Столбец 1 — ИИ-навыки из текста без HR-воды; Столбец 2 — все официальные теги ключевых навыков сайта с частотой.
+                      Технологии, рабочие задачи, предметная область и личные качества с разделением на «обязательно» и «будет плюсом», плюс склейка синонимов.
                     </p>
                   </div>
                   <div>
                     <div className="font-mono text-xs text-[#64748B]">03</div>
                     <h2 className="font-display text-sm font-bold text-[#0F172A] mt-1">
-                      Готовая таблица в Excel
+                      Проверка резюме и Excel
                     </h2>
                     <p className="mt-1.5 text-xs text-[#475569] leading-relaxed">
-                      Выгрузка в многостраничный XLSX, CSV с кириллицей или копирование в буфер для вставки в Google Таблицы.
+                      Подбор лучшего заголовка должности, поиск недостающих навыков в тексте резюме и выгрузка полной таблицы в Excel или CSV.
                     </p>
                   </div>
                 </div>
@@ -914,123 +1176,207 @@ export default function App() {
                   </div>
                 </section>
 
-                {/* Filter & Secondary Export Toolbar */}
-                <section className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[260px]">
-                    <div className="relative flex-1 max-w-xs">
-                      <Search className="w-3.5 h-3.5 text-[#94A3B8] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        type="text"
-                        value={tableSearch}
-                        onChange={(e) => setTableSearch(e.target.value)}
-                        placeholder="Поиск по навыкам и вакансиям…"
-                        className="w-full pl-8 pr-8 py-1.5 text-xs bg-white border border-[#E2E8F0] rounded-md text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#0F172A]"
-                      />
-                      {tableSearch && (
-                        <button
-                          type="button"
-                          onClick={() => setTableSearch('')}
-                          aria-label="Очистить поиск"
-                          className="absolute right-2 top-1/2 -translate-y-1/2 text-[#94A3B8] hover:text-[#0F172A] cursor-pointer"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
+                {/* Filter & Secondary Export Toolbar (hidden on Resume tab which has its own controls) */}
+                {activeTab !== 'resume' && (
+                  <section className="space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
+                        <div className="relative flex-1 min-w-[180px] max-w-xs">
+                          <Search className="w-3.5 h-3.5 text-[#94A3B8] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            type="text"
+                            value={tableSearch}
+                            onChange={(e) => setTableSearch(e.target.value)}
+                            placeholder="Поиск по навыкам и вакансиям…"
+                            className="w-full pl-8 pr-8 py-1.5 text-xs bg-white border border-[#E2E8F0] rounded-md text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#0F172A]"
+                          />
+                          {tableSearch && (
+                            <button
+                              type="button"
+                              onClick={() => setTableSearch('')}
+                              aria-label="Очистить поиск"
+                              className="absolute right-2 top-1/2 -translate-y-1/2 text-[#94A3B8] hover:text-[#0F172A] cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
 
-                    {activeTab !== 'vacancies' && (
-                      <div className="flex items-center gap-1 p-0.5 bg-[#E2E8F0]/70 rounded-md">
-                        {[
-                          { val: 1, label: 'Все' },
-                          { val: 2, label: 'От 2 вак.' },
-                          { val: 3, label: 'От 3+' },
-                        ].map((opt) => (
+                        {activeTab !== 'vacancies' && (
+                          <>
+                            <div className="flex items-center gap-1 p-0.5 bg-[#E2E8F0]/70 rounded-md">
+                              {[
+                                { val: 1, label: 'Все' },
+                                { val: 2, label: 'От 2 вак.' },
+                                { val: 3, label: 'От 3+' },
+                              ].map((opt) => (
+                                <button
+                                  key={opt.val}
+                                  type="button"
+                                  onClick={() => setMinCount(opt.val)}
+                                  className={`px-2.5 py-1 text-xs font-medium rounded whitespace-nowrap transition-colors cursor-pointer ${
+                                    minCount === opt.val
+                                      ? 'bg-white text-[#0F172A] shadow-xs'
+                                      : 'text-[#475569] hover:text-[#0F172A]'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
+
+                            <select
+                              aria-label="Группа навыков"
+                              value={categoryFilter}
+                              onChange={(e) =>
+                                setCategoryFilter(e.target.value as 'all' | SkillCategory)
+                              }
+                              className="px-2.5 py-1.5 text-xs bg-white border border-[#E2E8F0] rounded-md text-[#0F172A] focus:outline-none focus:border-[#0F172A]"
+                            >
+                              {CATEGORY_FILTER_OPTIONS.map((opt) => (
+                                <option key={opt.id} value={opt.id}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+
+                            <select
+                              aria-label="Важность требования"
+                              value={priorityFilter}
+                              onChange={(e) =>
+                                setPriorityFilter(e.target.value as 'all' | SkillPriority)
+                              }
+                              className="px-2.5 py-1.5 text-xs bg-white border border-[#E2E8F0] rounded-md text-[#0F172A] focus:outline-none focus:border-[#0F172A]"
+                            >
+                              {PRIORITY_FILTER_OPTIONS.map((opt) => (
+                                <option key={opt.id} value={opt.id}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </>
+                        )}
+
+                        {synonymRules.length > 0 && (
                           <button
-                            key={opt.val}
                             type="button"
-                            onClick={() => setMinCount(opt.val)}
-                            className={`px-2.5 py-1 text-xs font-medium rounded whitespace-nowrap transition-colors cursor-pointer ${
-                              minCount === opt.val
-                                ? 'bg-white text-[#0F172A] shadow-xs'
-                                : 'text-[#475569] hover:text-[#0F172A]'
-                            }`}
+                            onClick={() => setShowSynonymsPanel((v) => !v)}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#475569] bg-white border border-[#E2E8F0] hover:border-[#CBD5E1] rounded-md whitespace-nowrap cursor-pointer"
                           >
-                            {opt.label}
+                            <Merge className="w-3.5 h-3.5" />
+                            <span>Синонимы ({synonymRules.length})</span>
                           </button>
-                        ))}
+                        )}
+
+                        {stopWordsList.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowStopWordsPanel((v) => !v)}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#475569] bg-white border border-[#E2E8F0] hover:border-[#CBD5E1] rounded-md whitespace-nowrap cursor-pointer"
+                          >
+                            <EyeOff className="w-3.5 h-3.5" />
+                            <span>Скрыто ({stopWordsList.length})</span>
+                          </button>
+                        )}
                       </div>
-                    )}
 
-                    {stopWordsList.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setShowStopWordsPanel((v) => !v)}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#475569] bg-white border border-[#E2E8F0] hover:border-[#CBD5E1] rounded-md whitespace-nowrap cursor-pointer"
-                      >
-                        <EyeOff className="w-3.5 h-3.5" />
-                        <span>Скрыто ({stopWordsList.length})</span>
-                      </button>
-                    )}
-                  </div>
-
-                  {/* Secondary Export Controls */}
-                  <div className="flex flex-wrap items-center gap-2">
-                    {hasActiveFilters && (
-                      <div
-                        className="flex items-center gap-1 p-0.5 bg-[#E2E8F0]/70 rounded-md"
-                        title="Фильтры экрана по умолчанию не урезают выгрузку"
-                      >
+                      {/* Secondary Export Controls */}
+                      <div className="flex flex-wrap items-center gap-2">
+                        {hasActiveFilters && (
+                          <div
+                            className="flex items-center gap-1 p-0.5 bg-[#E2E8F0]/70 rounded-md"
+                            title="Фильтры экрана по умолчанию не урезают выгрузку"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => setExportScope('all')}
+                              className={`px-2 py-1 text-[11px] font-medium rounded whitespace-nowrap transition-colors cursor-pointer ${
+                                exportScope === 'all'
+                                  ? 'bg-white text-[#0F172A] shadow-xs'
+                                  : 'text-[#475569] hover:text-[#0F172A]'
+                              }`}
+                            >
+                              Выгрузка: все
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setExportScope('filtered')}
+                              className={`px-2 py-1 text-[11px] font-medium rounded whitespace-nowrap transition-colors cursor-pointer ${
+                                exportScope === 'filtered'
+                                  ? 'bg-white text-[#0F172A] shadow-xs'
+                                  : 'text-[#475569] hover:text-[#0F172A]'
+                              }`}
+                            >
+                              По фильтру
+                            </button>
+                          </div>
+                        )}
                         <button
                           type="button"
-                          onClick={() => setExportScope('all')}
-                          className={`px-2 py-1 text-[11px] font-medium rounded whitespace-nowrap transition-colors cursor-pointer ${
-                            exportScope === 'all'
-                              ? 'bg-white text-[#0F172A] shadow-xs'
-                              : 'text-[#475569] hover:text-[#0F172A]'
-                          }`}
+                          onClick={() => handleCopyTsv(false)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0F172A] bg-white border border-[#E2E8F0] hover:bg-[#F1F5F9] rounded-md whitespace-nowrap transition-colors cursor-pointer"
+                          title={`Скопировать два столбца (${exportScopeLabel}) для вставки в Excel / Google Таблицы`}
                         >
-                          Выгрузка: все
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>Копировать 2 столбца</span>
                         </button>
                         <button
                           type="button"
-                          onClick={() => setExportScope('filtered')}
-                          className={`px-2 py-1 text-[11px] font-medium rounded whitespace-nowrap transition-colors cursor-pointer ${
-                            exportScope === 'filtered'
-                              ? 'bg-white text-[#0F172A] shadow-xs'
-                              : 'text-[#475569] hover:text-[#0F172A]'
-                          }`}
+                          onClick={() => handleCopyTsv(true)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0F172A] bg-white border border-[#E2E8F0] hover:bg-[#F1F5F9] rounded-md whitespace-nowrap transition-colors cursor-pointer"
                         >
-                          По фильтру
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>С частотами</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleExportCsv}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0F172A] bg-white border border-[#E2E8F0] hover:bg-[#F1F5F9] rounded-md whitespace-nowrap transition-colors cursor-pointer"
+                        >
+                          <FileSpreadsheet className="w-3.5 h-3.5" />
+                          <span>CSV (UTF-8)</span>
                         </button>
                       </div>
-                    )}
+                    </div>
+                  </section>
+                )}
+
+                {/* User-merged Synonyms Management Panel */}
+                {showSynonymsPanel && synonymRules.length > 0 && (
+                  <section className="bg-white border border-[#E2E8F0] rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-medium text-[#475569]">
+                        Склеенные синонимы:
+                      </span>
+                      {synonymRules.map((rule) => (
+                        <button
+                          key={rule.id}
+                          type="button"
+                          onClick={() => handleRemoveSynonymRule(rule.id)}
+                          title="Нажмите, чтобы разъединить синонимы"
+                          className="inline-flex items-center gap-1.5 px-2 py-0.5 bg-[#F1F5F9] hover:bg-[#E2E8F0] text-[#334155] rounded text-xs cursor-pointer"
+                        >
+                          <span className="font-medium text-[#0F172A]">{rule.canonical}</span>
+                          <span className="text-[#64748B]">
+                            ({rule.aliases.filter((a) => a !== rule.canonical).join(', ')})
+                          </span>
+                          <X className="w-3 h-3 text-[#64748B]" />
+                        </button>
+                      ))}
+                    </div>
                     <button
                       type="button"
-                      onClick={() => handleCopyTsv(false)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0F172A] bg-white border border-[#E2E8F0] hover:bg-[#F1F5F9] rounded-md whitespace-nowrap transition-colors cursor-pointer"
-                      title={`Скопировать два столбца (${exportScopeLabel}) для вставки в Excel / Google Таблицы`}
+                      onClick={() => {
+                        setSynonymRules([]);
+                        setShowSynonymsPanel(false);
+                      }}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-[#475569] hover:text-[#0F172A] whitespace-nowrap cursor-pointer"
                     >
-                      <Copy className="w-3.5 h-3.5" />
-                      <span>Копировать 2 столбца</span>
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Сбросить все</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => handleCopyTsv(true)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0F172A] bg-white border border-[#E2E8F0] hover:bg-[#F1F5F9] rounded-md whitespace-nowrap transition-colors cursor-pointer"
-                    >
-                      <Copy className="w-3.5 h-3.5" />
-                      <span>С частотами</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleExportCsv}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0F172A] bg-white border border-[#E2E8F0] hover:bg-[#F1F5F9] rounded-md whitespace-nowrap transition-colors cursor-pointer"
-                    >
-                      <FileSpreadsheet className="w-3.5 h-3.5" />
-                      <span>CSV (UTF-8)</span>
-                    </button>
-                  </div>
-                </section>
+                  </section>
+                )}
 
                 {/* Stop-words management drawer (collapsible inline bar) */}
                 {showStopWordsPanel && stopWordsList.length > 0 && (
@@ -1079,6 +1425,7 @@ export default function App() {
                     }
                     onSelectSkill={handleSelectSkillFromTable}
                     onHideStopWord={handleHideStopWord}
+                    onMergeSynonyms={handleMergeSynonyms}
                   />
                 )}
 
@@ -1099,6 +1446,21 @@ export default function App() {
                     }
                   />
                 )}
+
+                {activeTab === 'resume' && (
+                  <ResumeAnalysisView
+                    vacancies={vacancies}
+                    allTextStats={allTextStats}
+                    allTagStats={allTagStats}
+                    synonymRules={synonymRules}
+                    resumeText={resumeText}
+                    onResumeTextChange={setResumeText}
+                    onSelectTerm={(label, normalized, column) =>
+                      setSelectedSkill({ label, normalized, column })
+                    }
+                    onNotify={showToast}
+                  />
+                )}
               </>
             )}
           </div>
@@ -1109,6 +1471,7 @@ export default function App() {
       <SkillContextDrawer
         selected={selectedSkill}
         vacancies={vacancies}
+        synonymRules={synonymRules}
         onClose={() => setSelectedSkill(null)}
         onHideStopWord={handleHideStopWord}
       />

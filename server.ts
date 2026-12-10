@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import type {
   CollectRequest,
   CollectStreamEvent,
+  ExtractedSkillItem,
   ManualVacancyInput,
   VacancyRecord,
 } from './src/types.ts';
@@ -148,6 +149,44 @@ async function startServer() {
       // Phase 2: Fetch full descriptions and key_skills for initial vacancies
       const collectedMap = new Map<string, { record: VacancyRecord; roleIds: string[]; areaId?: string }>();
       let fetchedCount = 0;
+      let captchaHit = false;
+      let captchaErrorMessage = '';
+
+      const emitPartialSnapshot = (
+        skillsById?: Map<string, ExtractedSkillItem[]>,
+        failedIds?: Map<string, string>
+      ) => {
+        if (collectedMap.size === 0) return;
+        const snapshot: VacancyRecord[] = Array.from(collectedMap.values()).map(({ record }) => {
+          if (!skillsById && !failedIds) return record;
+          const failMsg = failedIds?.get(record.id);
+          if (failMsg) {
+            return {
+              ...record,
+              extractedKeywords: [],
+              extractedSkillItems: [],
+              aiStatus: 'failed',
+              aiError: failMsg,
+            };
+          }
+          const skills = skillsById?.get(record.id);
+          if (skills && skills.length > 0) {
+            return {
+              ...record,
+              extractedKeywords: skills.map((s) => s.term),
+              extractedSkillItems: skills,
+              aiStatus: 'ok',
+              aiError: undefined,
+            };
+          }
+          return record;
+        });
+        sendEvent({
+          type: 'partial',
+          vacancies: snapshot,
+          warnings: [...warnings],
+        });
+      };
 
       sendEvent({
         type: 'progress',
@@ -162,6 +201,7 @@ async function startServer() {
         3,
         140,
         async (id) => {
+          if (captchaHit) return;
           try {
             const detail = await fetchVacancyDetail(
               id,
@@ -172,8 +212,15 @@ async function startServer() {
             collectedMap.set(id, detail);
           } catch (err) {
             if ((err as Error)?.name === 'AbortError') throw err;
-            if (err instanceof HhApiError && err.status === 403) {
-              throw err;
+            if (
+              err instanceof HhApiError &&
+              (err.status === 403 || err.code === 'CAPTCHA_REQUIRED')
+            ) {
+              if (!captchaHit) {
+                captchaHit = true;
+                captchaErrorMessage = err.message;
+              }
+              return;
             }
             if (err instanceof HhApiError && err.code === 'UNRECOGNIZED_PAGE') {
               unrecognizedCount += 1;
@@ -181,14 +228,19 @@ async function startServer() {
               skippedCount += 1;
             }
           } finally {
-            fetchedCount += 1;
-            sendEvent({
-              type: 'progress',
-              stage: 'details',
-              message: `Загрузка описаний и тегов навыков (${fetchedCount} из ${seedIds.length})…`,
-              current: fetchedCount,
-              total: seedIds.length,
-            });
+            if (!captchaHit) {
+              fetchedCount += 1;
+              sendEvent({
+                type: 'progress',
+                stage: 'details',
+                message: `Загрузка описаний и тегов навыков (${fetchedCount} из ${seedIds.length})…`,
+                current: fetchedCount,
+                total: seedIds.length,
+              });
+              if (collectedMap.size > 0 && collectedMap.size % 5 === 0) {
+                emitPartialSnapshot();
+              }
+            }
           }
         },
         abortController.signal
@@ -196,22 +248,35 @@ async function startServer() {
 
       const primaryEntries = Array.from(collectedMap.values());
       if (primaryEntries.length === 0) {
-        const reason =
-          unrecognizedCount > 0
-            ? `Страницы hh.ru (${unrecognizedCount} шт.) не удалось распознать — возможно, формат страницы изменился или сработала защита сайта.`
-            : 'Не удалось загрузить ни одной вакансии (возможно, ссылки устарели или перемещены в архив).';
+        const reason = captchaHit
+          ? captchaErrorMessage
+          : unrecognizedCount > 0
+          ? `Страницы hh.ru (${unrecognizedCount} шт.) не удалось распознать — возможно, формат страницы изменился или сработала защита сайта.`
+          : 'Не удалось загрузить ни одной вакансии (возможно, ссылки устарели или перемещены в архив).';
         sendEvent({
           type: 'error',
-          code: unrecognizedCount > 0 ? 'UNRECOGNIZED_PAGE' : 'NO_DETAILS',
+          code: captchaHit
+            ? 'CAPTCHA_REQUIRED'
+            : unrecognizedCount > 0
+            ? 'UNRECOGNIZED_PAGE'
+            : 'NO_DETAILS',
           message: reason,
         });
         res.end();
         return;
       }
 
-      // Phase 3: Optional similar vacancies discovery across ALL primary vacancies
+      if (captchaHit) {
+        const msg = `Сайт hh.ru запросил капчу после загрузки ${primaryEntries.length} вакансий — дальнейшая загрузка остановлена, разбираем уже скачанные.`;
+        warnings.push(msg);
+        sendEvent({ type: 'warning', message: msg });
+      }
+
+      emitPartialSnapshot();
+
+      // Phase 3: Optional similar vacancies discovery across ALL primary vacancies (skipped if captcha already triggered)
       let similarAddedCount = 0;
-      if (includeSimilar) {
+      if (includeSimilar && !captchaHit) {
         const parentsToExpand = primaryEntries;
         const maxSimilarTotal = Math.max(0, 100 - primaryEntries.length);
         const similarQueue: Array<{ id: string; parentId: string }> = [];
@@ -232,7 +297,7 @@ async function startServer() {
           3,
           100,
           async (parent) => {
-            if (similarQueue.length >= maxSimilarTotal) {
+            if (captchaHit || similarQueue.length >= maxSimilarTotal) {
               checkedParents += 1;
               return;
             }
@@ -245,23 +310,35 @@ async function startServer() {
               return;
             }
 
-            const simRes = await fetchSimilarVacancyIds(
-              parent.record,
-              parent.roleIds,
-              parent.areaId,
-              remainingBudget,
-              seenIds,
-              abortController.signal
-            );
+            try {
+              const simRes = await fetchSimilarVacancyIds(
+                parent.record,
+                parent.roleIds,
+                parent.areaId,
+                remainingBudget,
+                seenIds,
+                abortController.signal
+              );
 
-            if (simRes.usedFallback) {
-              usedSearchFallback = true;
-            }
+              if (simRes.usedFallback) {
+                usedSearchFallback = true;
+              }
 
-            for (const simId of simRes.ids) {
-              if (!seenIds.has(simId) && similarQueue.length < maxSimilarTotal) {
-                seenIds.add(simId);
-                similarQueue.push({ id: simId, parentId: parent.record.id });
+              for (const simId of simRes.ids) {
+                if (!seenIds.has(simId) && similarQueue.length < maxSimilarTotal) {
+                  seenIds.add(simId);
+                  similarQueue.push({ id: simId, parentId: parent.record.id });
+                }
+              }
+            } catch (err) {
+              if ((err as Error)?.name === 'AbortError') throw err;
+              if (
+                err instanceof HhApiError &&
+                (err.status === 403 || err.code === 'CAPTCHA_REQUIRED')
+              ) {
+                captchaHit = true;
+                captchaErrorMessage = err.message;
+                return;
               }
             }
 
@@ -284,7 +361,7 @@ async function startServer() {
           sendEvent({ type: 'warning', message: msg });
         }
 
-        if (similarQueue.length > 0) {
+        if (similarQueue.length > 0 && !captchaHit) {
           let simFetched = 0;
           sendEvent({
             type: 'progress',
@@ -299,6 +376,7 @@ async function startServer() {
             3,
             140,
             async (item) => {
+              if (captchaHit) return;
               try {
                 const detail = await fetchVacancyDetail(
                   item.id,
@@ -310,30 +388,53 @@ async function startServer() {
                 similarAddedCount += 1;
               } catch (err) {
                 if ((err as Error)?.name === 'AbortError') throw err;
+                if (
+                  err instanceof HhApiError &&
+                  (err.status === 403 || err.code === 'CAPTCHA_REQUIRED')
+                ) {
+                  if (!captchaHit) {
+                    captchaHit = true;
+                    captchaErrorMessage = err.message;
+                  }
+                  return;
+                }
                 if (err instanceof HhApiError && err.code === 'UNRECOGNIZED_PAGE') {
                   unrecognizedCount += 1;
                 } else {
                   skippedCount += 1;
                 }
               } finally {
-                simFetched += 1;
-                sendEvent({
-                  type: 'progress',
-                  stage: 'similar',
-                  message: `Загрузка похожих вакансий (${simFetched} из ${similarQueue.length})…`,
-                  current: simFetched,
-                  total: similarQueue.length,
-                });
+                if (!captchaHit) {
+                  simFetched += 1;
+                  sendEvent({
+                    type: 'progress',
+                    stage: 'similar',
+                    message: `Загрузка похожих вакансий (${simFetched} из ${similarQueue.length})…`,
+                    current: simFetched,
+                    total: similarQueue.length,
+                  });
+                  if (simFetched % 5 === 0) {
+                    emitPartialSnapshot();
+                  }
+                }
               }
             },
             abortController.signal
           );
+
+          if (captchaHit) {
+            const msg = `Сайт hh.ru запросил капчу при загрузке похожих вакансий — загрузка остановлена, разбираем уже собранные (${collectedMap.size} вак.).`;
+            warnings.push(msg);
+            sendEvent({ type: 'warning', message: msg });
+          }
         }
       }
 
+      emitPartialSnapshot();
+
       const allVacancies = Array.from(collectedMap.values()).map((entry) => entry.record);
 
-      // Phase 4: Resilient full-text AI keyword extraction via Gemini (with cache, pacing & 429 countdown)
+      // Phase 4: Resilient full-text AI keyword extraction via Gemini (with cache, pacing, fallback & fatal-error bailout)
       const aiInputs = allVacancies.map((v) => ({
         id: v.id,
         title: v.title,
@@ -363,7 +464,10 @@ async function startServer() {
             total: info.total,
           });
         },
-        abortController.signal
+        abortController.signal,
+        (skillsSoFar, failedSoFar) => {
+          emitPartialSnapshot(skillsSoFar, failedSoFar);
+        }
       );
 
       let aiFailedCount = 0;
@@ -379,11 +483,13 @@ async function startServer() {
           return {
             ...v,
             extractedKeywords: [],
+            extractedSkillItems: [],
             aiStatus: 'failed',
             aiError: failedMsg,
           };
         }
 
+        const skillItems = aiOutcome.skillsById.get(v.id) ?? [];
         const extracted = aiOutcome.keywordsById.get(v.id) ?? [];
         if (aiOutcome.emptyIds.has(v.id) || extracted.length === 0) {
           aiEmptyCount += 1;
@@ -391,6 +497,7 @@ async function startServer() {
           return {
             ...v,
             extractedKeywords: [],
+            extractedSkillItems: [],
             aiStatus: 'empty',
           };
         }
@@ -398,6 +505,7 @@ async function startServer() {
         return {
           ...v,
           extractedKeywords: extracted,
+          extractedSkillItems: skillItems,
           aiStatus: 'ok',
         };
       });
@@ -487,6 +595,7 @@ async function startServer() {
       const outcome = await extractKeywordsForVacancies(inputs);
       res.json({
         keywordsById: Object.fromEntries(outcome.keywordsById.entries()),
+        skillsById: Object.fromEntries(outcome.skillsById.entries()),
         failedIds: Object.fromEntries(outcome.failedIds.entries()),
         emptyIds: Array.from(outcome.emptyIds),
         cachedCount: outcome.cachedCount,
@@ -552,12 +661,25 @@ async function startServer() {
             total: info.total,
           });
         },
-        abortController.signal
+        abortController.signal,
+        (skillsSoFar, failedSoFar) => {
+          const kwObj: Record<string, string[]> = {};
+          for (const [id, list] of skillsSoFar.entries()) {
+            kwObj[id] = list.map((s) => s.term);
+          }
+          writeEvent({
+            type: 'partial',
+            keywordsById: kwObj,
+            skillsById: Object.fromEntries(skillsSoFar.entries()),
+            failedIds: Object.fromEntries(failedSoFar.entries()),
+          });
+        }
       );
 
       writeEvent({
         type: 'complete',
         keywordsById: Object.fromEntries(outcome.keywordsById.entries()),
+        skillsById: Object.fromEntries(outcome.skillsById.entries()),
         failedIds: Object.fromEntries(outcome.failedIds.entries()),
         emptyIds: Array.from(outcome.emptyIds),
         cachedCount: outcome.cachedCount,
@@ -628,6 +750,7 @@ async function startServer() {
         descriptionText: desc,
         hhTags: tags,
         extractedKeywords: [],
+        extractedSkillItems: [],
       });
     }
 
@@ -648,12 +771,20 @@ async function startServer() {
       const enriched: VacancyRecord[] = sanitized.map((v) => {
         const failedMsg = outcome.failedIds.get(v.id);
         if (failedMsg) {
-          return { ...v, extractedKeywords: [], aiStatus: 'failed', aiError: failedMsg };
+          return {
+            ...v,
+            extractedKeywords: [],
+            extractedSkillItems: [],
+            aiStatus: 'failed',
+            aiError: failedMsg,
+          };
         }
+        const skillItems = outcome.skillsById.get(v.id) ?? [];
         const extracted = outcome.keywordsById.get(v.id) ?? [];
         return {
           ...v,
           extractedKeywords: extracted,
+          extractedSkillItems: skillItems,
           aiStatus: extracted.length > 0 ? 'ok' : 'empty',
         };
       });

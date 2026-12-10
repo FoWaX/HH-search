@@ -1,6 +1,10 @@
 import { ExternalLink, EyeOff, X } from 'lucide-react';
-import type { VacancyRecord } from '../types';
-import { normalizeSkillKey, sourceLabelRu } from '../utils/analytics';
+import type { SynonymRule, VacancyRecord } from '../types';
+import {
+  buildCustomAliasLookup,
+  normalizeSkillKey,
+  sourceLabelRu,
+} from '../utils/analytics';
 
 export interface SelectedSkillContext {
   label: string;
@@ -11,6 +15,7 @@ export interface SelectedSkillContext {
 interface SkillContextDrawerProps {
   selected: SelectedSkillContext | null;
   vacancies: VacancyRecord[];
+  synonymRules: SynonymRule[];
   onClose: () => void;
   onHideStopWord: (normalized: string) => void;
 }
@@ -42,27 +47,30 @@ function isSafeUrl(url: string): boolean {
 export function SkillContextDrawer({
   selected,
   vacancies,
+  synonymRules,
   onClose,
   onHideStopWord,
 }: SkillContextDrawerProps) {
   if (!selected) return null;
 
+  const lookup = buildCustomAliasLookup(synonymRules);
+
   const matching = vacancies.filter((v) => {
     const inText = v.extractedKeywords.some(
-      (k) => normalizeSkillKey(k) === selected.normalized
+      (k) => normalizeSkillKey(k, lookup) === selected.normalized
     );
     const inTags = v.hhTags.some(
-      (t) => normalizeSkillKey(t) === selected.normalized
+      (t) => normalizeSkillKey(t, lookup) === selected.normalized
     );
     return inText || inTags;
   });
 
   const textMatches = matching.filter((v) =>
-    v.extractedKeywords.some((k) => normalizeSkillKey(k) === selected.normalized)
+    v.extractedKeywords.some((k) => normalizeSkillKey(k, lookup) === selected.normalized)
   ).length;
 
   const tagMatches = matching.filter((v) =>
-    v.hhTags.some((t) => normalizeSkillKey(t) === selected.normalized)
+    v.hhTags.some((t) => normalizeSkillKey(t, lookup) === selected.normalized)
   ).length;
 
   return (
@@ -127,10 +135,10 @@ export function SkillContextDrawer({
           ) : (
             matching.map((v) => {
               const inText = v.extractedKeywords.some(
-                (k) => normalizeSkillKey(k) === selected.normalized
+                (k) => normalizeSkillKey(k, lookup) === selected.normalized
               );
               const inTags = v.hhTags.some(
-                (t) => normalizeSkillKey(t) === selected.normalized
+                (t) => normalizeSkillKey(t, lookup) === selected.normalized
               );
               const whereLabel =
                 inText && inTags
