@@ -567,7 +567,7 @@ function parseVacancyFallbackFromHtml(
   source: VacancySource,
   sourceParentId?: string
 ): VacancyRecord {
-  let title = `Вакансия #${id}`;
+  let title = '';
   let company = 'Компания не указана';
   let areaName = 'Регион не указан';
   let descriptionHtml = '';
@@ -601,6 +601,13 @@ function parseVacancyFallbackFromHtml(
     }
   }
 
+  if (!title) {
+    const titleMatch = html.match(/data-qa=["']vacancy-title["'][^>]*>([\s\S]*?)<\/h1>/i);
+    if (titleMatch?.[1]) {
+      title = stripHtmlToText(titleMatch[1]).trim();
+    }
+  }
+
   if (!descriptionHtml) {
     const descMatch = html.match(
       /data-qa=["']vacancy-description["'][^>]*>([\s\S]*?)<\/div>/i
@@ -616,9 +623,20 @@ function parseVacancyFallbackFromHtml(
     )
   );
 
+  const descriptionText = stripHtmlToText(descriptionHtml);
+
+  // Never silently emit an empty placeholder vacancy when the page was not recognized
+  if (!descriptionText && skillTags.length === 0) {
+    throw new HhApiError(
+      `Страница вакансии #${id} на hh.ru не распознана (нет описания и тегов).`,
+      422,
+      'UNRECOGNIZED_PAGE'
+    );
+  }
+
   return {
     id,
-    title,
+    title: title || `Вакансия #${id}`,
     company,
     areaName,
     salaryText: 'Не указана',
@@ -628,7 +646,7 @@ function parseVacancyFallbackFromHtml(
     url: `${HH_WEB_BASE}/vacancy/${id}`,
     source,
     sourceParentId,
-    descriptionText: stripHtmlToText(descriptionHtml),
+    descriptionText,
     hhTags: skillTags,
     extractedKeywords: [],
   };
@@ -664,6 +682,15 @@ export async function fetchVacancyDetail(
     )
   );
 
+  const descriptionText = stripHtmlToText(v.description || '');
+  if (!v.name && !descriptionText && hhTags.length === 0) {
+    throw new HhApiError(
+      `Страница вакансии #${id} на hh.ru вернула пустую структуру.`,
+      422,
+      'UNRECOGNIZED_PAGE'
+    );
+  }
+
   const roleIds = (v.professionalRoleIds ?? [])
     .map((r) => String(r).trim())
     .filter((r) => /^\d+$/.test(r));
@@ -680,7 +707,8 @@ export async function fetchVacancyDetail(
   const record: VacancyRecord = {
     id: String(v.vacancyId ?? v.id ?? id),
     title: v.name?.trim() || `Вакансия #${id}`,
-    company: v.company?.visibleName?.trim() || v.company?.name?.trim() || 'Компания не указана',
+    company:
+      v.company?.visibleName?.trim() || v.company?.name?.trim() || 'Компания не указана',
     areaName: v.area?.name?.trim() || 'Регион не указан',
     salaryText: formatSalary(v.compensation),
     experience: EXPERIENCE_LABELS_RU[v.workExperience ?? ''] || 'Не указан',
@@ -689,7 +717,7 @@ export async function fetchVacancyDetail(
     url: `${HH_WEB_BASE}/vacancy/${id}`,
     source,
     sourceParentId,
-    descriptionText: stripHtmlToText(v.description || ''),
+    descriptionText,
     hhTags,
     extractedKeywords: [],
   };
@@ -699,6 +727,49 @@ export async function fetchVacancyDetail(
     roleIds,
     areaId: v.area?.id != null ? String(v.area.id) : undefined,
   };
+}
+
+interface HhRelatedShardResponse {
+  resultsFound?: number;
+  totalPages?: number;
+  vacancies?: Array<{ vacancyId?: number | string; id?: number | string }>;
+}
+
+async function fetchNativeRelatedIds(
+  vacancyId: string,
+  maxCount: number,
+  excludeIds: Set<string>,
+  signal?: AbortSignal
+): Promise<string[]> {
+  const collected: string[] = [];
+  const maxPages = maxCount > 6 ? 2 : 1;
+
+  for (let page = 0; page < maxPages && collected.length < maxCount; page++) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    const url = `${HH_WEB_BASE}/shards/vacancy/related_vacancies?vacancyId=${vacancyId}&page=${page}`;
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        ...getWebHeaders(),
+        Accept: 'application/json',
+      },
+      signal,
+    });
+    if (!res.ok) break;
+    const data = (await res.json().catch(() => null)) as HhRelatedShardResponse | null;
+    const list = data?.vacancies ?? [];
+    if (list.length === 0) break;
+
+    for (const item of list) {
+      const id = String(item.vacancyId ?? item.id ?? '').trim();
+      if (/^\d{5,12}$/.test(id) && !excludeIds.has(id) && !collected.includes(id)) {
+        collected.push(id);
+        if (collected.length >= maxCount) break;
+      }
+    }
+  }
+
+  return collected;
 }
 
 export async function fetchSimilarVacancyIds(
@@ -711,13 +782,28 @@ export async function fetchSimilarVacancyIds(
 ): Promise<{ ids: string[]; usedFallback: boolean }> {
   const safeCount = Math.min(Math.max(1, maxCount), 10);
 
+  // 1. Primary: hh.ru native "Похожие вакансии" JSON shard endpoint
+  try {
+    const nativeIds = await fetchNativeRelatedIds(
+      parent.id,
+      safeCount,
+      excludeIds,
+      signal
+    );
+    if (nativeIds.length > 0) {
+      return { ids: nativeIds, usedFallback: false };
+    }
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError') throw err;
+  }
+
+  // 2. Fallback: search by professional_role + title + top official hh tag
   const titleWords = parent.title
     .replace(/[()[\]{}"«»/\\|–—,-]/g, ' ')
     .split(/\s+/)
     .filter((w) => w.length > 1)
     .slice(0, 4);
 
-  // Add top official skill tag if not already present in title for sharper similarity matching
   const topSkill = parent.hhTags.find(
     (tag) =>
       tag.length <= 24 &&
@@ -729,7 +815,7 @@ export async function fetchSimilarVacancyIds(
     : titleWords.join(' ');
 
   if (!searchTerms && !roleIds[0]) {
-    return { ids: [], usedFallback: false };
+    return { ids: [], usedFallback: true };
   }
 
   try {
@@ -749,10 +835,10 @@ export async function fetchSimilarVacancyIds(
       .filter((id) => !excludeIds.has(id))
       .slice(0, safeCount);
 
-    return { ids: foundIds, usedFallback: false };
+    return { ids: foundIds, usedFallback: true };
   } catch (err) {
     if ((err as Error)?.name === 'AbortError') throw err;
-    return { ids: [], usedFallback: false };
+    return { ids: [], usedFallback: true };
   }
 }
 

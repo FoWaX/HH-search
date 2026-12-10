@@ -10,12 +10,15 @@ interface VacanciesTableProps {
   onRemoveVacancy: (id: string) => void;
 }
 
-const SOURCE_FILTERS: Array<{ id: 'all' | VacancySource; label: string }> = [
+type VacancyFilter = 'all' | 'ai_issues' | VacancySource;
+
+const SOURCE_FILTERS: Array<{ id: VacancyFilter; label: string }> = [
   { id: 'all', label: 'Все' },
   { id: 'search', label: 'Поиск' },
   { id: 'similar', label: 'Похожие' },
   { id: 'url', label: 'По ссылкам' },
   { id: 'manual', label: 'Вручную' },
+  { id: 'ai_issues', label: 'Проблемы ИИ' },
 ];
 
 function isSafeExternalUrl(url: string): boolean {
@@ -34,28 +37,40 @@ export function VacanciesTable({
   onSelectTerm,
   onRemoveVacancy,
 }: VacanciesTableProps) {
-  const [sourceFilter, setSourceFilter] = useState<'all' | VacancySource>('all');
+  const [sourceFilter, setSourceFilter] = useState<VacancyFilter>('all');
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
   const sourceCounts = useMemo(() => {
-    const counts: Record<string, number> = { all: vacancies.length };
+    const counts: Record<string, number> = { all: vacancies.length, ai_issues: 0 };
     for (const v of vacancies) {
       counts[v.source] = (counts[v.source] ?? 0) + 1;
+      if (v.aiStatus === 'failed' || v.aiStatus === 'empty') {
+        counts.ai_issues += 1;
+      }
     }
     return counts;
   }, [vacancies]);
 
+  const effectiveFilter: VacancyFilter =
+    sourceFilter !== 'all' && (sourceCounts[sourceFilter] ?? 0) === 0
+      ? 'all'
+      : sourceFilter;
+
   const filtered = useMemo(() => {
     const q = normalizeSkillKey(searchQuery);
     return vacancies.filter((v) => {
-      if (sourceFilter !== 'all' && v.source !== sourceFilter) return false;
+      if (effectiveFilter === 'ai_issues') {
+        if (v.aiStatus !== 'failed' && v.aiStatus !== 'empty') return false;
+      } else if (effectiveFilter !== 'all' && v.source !== effectiveFilter) {
+        return false;
+      }
       if (!q) return true;
       const haystack = normalizeSkillKey(
         `${v.title} ${v.company} ${v.areaName} ${v.extractedKeywords.join(' ')} ${v.hhTags.join(' ')}`
       );
       return haystack.includes(q);
     });
-  }, [vacancies, sourceFilter, searchQuery]);
+  }, [vacancies, effectiveFilter, searchQuery]);
 
   return (
     <div className="bg-white border border-[#E2E8F0] rounded-lg overflow-hidden">
@@ -64,7 +79,7 @@ export function VacanciesTable({
           {SOURCE_FILTERS.map((opt) => {
             const count = sourceCounts[opt.id] ?? 0;
             if (opt.id !== 'all' && count === 0) return null;
-            const active = sourceFilter === opt.id;
+            const active = effectiveFilter === opt.id;
             return (
               <button
                 key={opt.id}
@@ -73,6 +88,8 @@ export function VacanciesTable({
                 className={`px-2.5 py-1 text-xs font-medium rounded whitespace-nowrap transition-colors cursor-pointer ${
                   active
                     ? 'bg-white text-[#0F172A] shadow-xs'
+                    : opt.id === 'ai_issues'
+                    ? 'text-[#B45309] hover:text-[#92400E]'
                     : 'text-[#475569] hover:text-[#0F172A]'
                 }`}
               >
@@ -155,7 +172,29 @@ export function VacanciesTable({
                       </td>
                       <td className="py-3 px-3">
                         {v.extractedKeywords.length === 0 ? (
-                          <span className="text-xs text-[#94A3B8]">Не выделены</span>
+                          v.aiStatus === 'failed' ? (
+                            <div className="text-xs leading-snug">
+                              <span className="font-medium text-[#DC2626]">
+                                Ошибка ИИ
+                              </span>
+                              {v.aiError && (
+                                <p className="text-[11px] text-[#64748B] mt-0.5 line-clamp-2" title={v.aiError}>
+                                  {v.aiError}
+                                </p>
+                              )}
+                            </div>
+                          ) : v.aiStatus === 'empty' ? (
+                            <div className="text-xs leading-snug">
+                              <span className="font-medium text-[#B45309]">
+                                ИИ не вернул слова
+                              </span>
+                              <p className="text-[11px] text-[#64748B] mt-0.5">
+                                Описание пропущено или без явных навыков
+                              </p>
+                            </div>
+                          ) : (
+                            <span className="text-xs text-[#94A3B8]">Не выделены</span>
+                          )
                         ) : (
                           <div className="text-xs leading-relaxed text-[#334155]">
                             {v.extractedKeywords.map((kw, i) => (

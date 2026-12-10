@@ -19,7 +19,10 @@ import {
   searchVacancyIds,
   stripHtmlToText,
 } from './server/hhClient.ts';
-import { extractKeywordsForVacancies } from './server/geminiExtractor.ts';
+import {
+  buildDynamicBatches,
+  extractKeywordsForVacancies,
+} from './server/geminiExtractor.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -102,6 +105,7 @@ async function startServer() {
 
     const warnings: string[] = [];
     let skippedCount = 0;
+    let unrecognizedCount = 0;
 
     try {
       // Phase 1: Discover initial vacancy IDs
@@ -171,7 +175,11 @@ async function startServer() {
             if (err instanceof HhApiError && err.status === 403) {
               throw err;
             }
-            skippedCount += 1;
+            if (err instanceof HhApiError && err.code === 'UNRECOGNIZED_PAGE') {
+              unrecognizedCount += 1;
+            } else {
+              skippedCount += 1;
+            }
           } finally {
             fetchedCount += 1;
             sendEvent({
@@ -188,69 +196,90 @@ async function startServer() {
 
       const primaryEntries = Array.from(collectedMap.values());
       if (primaryEntries.length === 0) {
+        const reason =
+          unrecognizedCount > 0
+            ? `Страницы hh.ru (${unrecognizedCount} шт.) не удалось распознать — возможно, формат страницы изменился или сработала защита сайта.`
+            : 'Не удалось загрузить ни одной вакансии (возможно, ссылки устарели или перемещены в архив).';
         sendEvent({
           type: 'error',
-          code: 'NO_DETAILS',
-          message: 'Не удалось загрузить ни одной вакансии (возможно, ссылки устарели или перемещены в архив).',
+          code: unrecognizedCount > 0 ? 'UNRECOGNIZED_PAGE' : 'NO_DETAILS',
+          message: reason,
         });
         res.end();
         return;
       }
 
-      // Phase 3: Optional similar vacancies discovery & fetching
+      // Phase 3: Optional similar vacancies discovery across ALL primary vacancies
       let similarAddedCount = 0;
       if (includeSimilar) {
-        const parentsToExpand = primaryEntries.slice(0, Math.min(primaryEntries.length, 6));
-        const maxSimilarTotal = Math.max(0, 60 - primaryEntries.length);
+        const parentsToExpand = primaryEntries;
+        const maxSimilarTotal = Math.max(0, 100 - primaryEntries.length);
         const similarQueue: Array<{ id: string; parentId: string }> = [];
         const seenIds = new Set<string>(collectedMap.keys());
         let usedSearchFallback = false;
+        let checkedParents = 0;
 
         sendEvent({
           type: 'progress',
           stage: 'similar',
-          message: `Поиск похожих вакансий для ${parentsToExpand.length} базовых позиций…`,
+          message: `Поиск похожих вакансий на hh.ru для ${parentsToExpand.length} вакансий…`,
           current: 0,
           total: parentsToExpand.length,
         });
 
-        for (let i = 0; i < parentsToExpand.length; i++) {
-          if (similarQueue.length >= maxSimilarTotal) break;
-          const parent = parentsToExpand[i];
-          const remainingBudget = Math.min(similarPerVacancy, maxSimilarTotal - similarQueue.length);
-
-          const simRes = await fetchSimilarVacancyIds(
-            parent.record,
-            parent.roleIds,
-            parent.areaId,
-            remainingBudget,
-            seenIds,
-            abortController.signal
-          );
-
-          if (simRes.usedFallback) {
-            usedSearchFallback = true;
-          }
-
-          for (const simId of simRes.ids) {
-            if (!seenIds.has(simId) && similarQueue.length < maxSimilarTotal) {
-              seenIds.add(simId);
-              similarQueue.push({ id: simId, parentId: parent.record.id });
+        await mapWithConcurrency(
+          parentsToExpand,
+          3,
+          100,
+          async (parent) => {
+            if (similarQueue.length >= maxSimilarTotal) {
+              checkedParents += 1;
+              return;
             }
-          }
+            const remainingBudget = Math.min(
+              similarPerVacancy,
+              maxSimilarTotal - similarQueue.length
+            );
+            if (remainingBudget <= 0) {
+              checkedParents += 1;
+              return;
+            }
 
-          sendEvent({
-            type: 'progress',
-            stage: 'similar',
-            message: `Поиск похожих вакансий (${i + 1} из ${parentsToExpand.length}) — найдено ${similarQueue.length}…`,
-            current: i + 1,
-            total: parentsToExpand.length,
-          });
-        }
+            const simRes = await fetchSimilarVacancyIds(
+              parent.record,
+              parent.roleIds,
+              parent.areaId,
+              remainingBudget,
+              seenIds,
+              abortController.signal
+            );
+
+            if (simRes.usedFallback) {
+              usedSearchFallback = true;
+            }
+
+            for (const simId of simRes.ids) {
+              if (!seenIds.has(simId) && similarQueue.length < maxSimilarTotal) {
+                seenIds.add(simId);
+                similarQueue.push({ id: simId, parentId: parent.record.id });
+              }
+            }
+
+            checkedParents += 1;
+            sendEvent({
+              type: 'progress',
+              stage: 'similar',
+              message: `Поиск похожих вакансий (${checkedParents} из ${parentsToExpand.length}) — найдено ${similarQueue.length}…`,
+              current: checkedParents,
+              total: parentsToExpand.length,
+            });
+          },
+          abortController.signal
+        );
 
         if (usedSearchFallback && similarQueue.length > 0) {
           const msg =
-            'Часть похожих вакансий подобрана через дополнительный поиск по роли и названию.';
+            'Для части вакансий похожие подобраны через дополнительный поиск по роли и названию.';
           warnings.push(msg);
           sendEvent({ type: 'warning', message: msg });
         }
@@ -281,7 +310,11 @@ async function startServer() {
                 similarAddedCount += 1;
               } catch (err) {
                 if ((err as Error)?.name === 'AbortError') throw err;
-                skippedCount += 1;
+                if (err instanceof HhApiError && err.code === 'UNRECOGNIZED_PAGE') {
+                  unrecognizedCount += 1;
+                } else {
+                  skippedCount += 1;
+                }
               } finally {
                 simFetched += 1;
                 sendEvent({
@@ -300,41 +333,98 @@ async function startServer() {
 
       const allVacancies = Array.from(collectedMap.values()).map((entry) => entry.record);
 
-      // Phase 4: AI keyword extraction via Gemini
-      const totalBatches = Math.ceil(allVacancies.length / 20);
+      // Phase 4: Resilient full-text AI keyword extraction via Gemini (with cache, pacing & 429 countdown)
+      const aiInputs = allVacancies.map((v) => ({
+        id: v.id,
+        title: v.title,
+        descriptionText: v.descriptionText,
+      }));
+      const totalBatches = Math.max(
+        1,
+        buildDynamicBatches(aiInputs.filter((x) => x.descriptionText.trim().length > 0)).length
+      );
+
       sendEvent({
         type: 'progress',
         stage: 'ai',
-        message: `ИИ-извлечение ключевых навыков из текстов (пакет 0 из ${totalBatches})…`,
+        message: `Подготовка ИИ-извлечения навыков (${aiInputs.length} вак.)…`,
         current: 0,
         total: totalBatches,
       });
 
-      const extractedMap = await extractKeywordsForVacancies(
-        allVacancies.map((v) => ({
-          id: v.id,
-          title: v.title,
-          descriptionText: v.descriptionText,
-        })),
-        (completed, total) => {
+      const aiOutcome = await extractKeywordsForVacancies(
+        aiInputs,
+        (info) => {
           sendEvent({
             type: 'progress',
             stage: 'ai',
-            message: `ИИ-извлечение ключевых навыков из текстов (пакет ${completed} из ${total})…`,
-            current: completed,
-            total,
+            message: info.message,
+            current: info.current,
+            total: info.total,
           });
         },
         abortController.signal
       );
 
-      const enrichedVacancies = allVacancies.map((v) => ({
-        ...v,
-        extractedKeywords: extractedMap.get(v.id) ?? [],
-      }));
+      let aiFailedCount = 0;
+      let aiEmptyCount = 0;
+      let firstAiError = '';
+      const emptyTitles: string[] = [];
 
+      const enrichedVacancies: VacancyRecord[] = allVacancies.map((v) => {
+        const failedMsg = aiOutcome.failedIds.get(v.id);
+        if (failedMsg) {
+          aiFailedCount += 1;
+          if (!firstAiError) firstAiError = failedMsg;
+          return {
+            ...v,
+            extractedKeywords: [],
+            aiStatus: 'failed',
+            aiError: failedMsg,
+          };
+        }
+
+        const extracted = aiOutcome.keywordsById.get(v.id) ?? [];
+        if (aiOutcome.emptyIds.has(v.id) || extracted.length === 0) {
+          aiEmptyCount += 1;
+          if (emptyTitles.length < 3) emptyTitles.push(v.title);
+          return {
+            ...v,
+            extractedKeywords: [],
+            aiStatus: 'empty',
+          };
+        }
+
+        return {
+          ...v,
+          extractedKeywords: extracted,
+          aiStatus: 'ok',
+        };
+      });
+
+      if (unrecognizedCount > 0) {
+        warnings.push(
+          `Не удалось распознать страниц hh.ru: ${unrecognizedCount} (исключены, чтобы не добавлять пустые вакансии).`
+        );
+      }
       if (skippedCount > 0) {
         warnings.push(`Пропущено недоступных или архивных вакансий: ${skippedCount}.`);
+      }
+      if (aiOutcome.usedFallbackModel && aiFailedCount < enrichedVacancies.length) {
+        warnings.push(
+          'Часть или все описания разобраны лёгкой моделью Gemini Flash Lite (из-за лимита основной модели).'
+        );
+      }
+      if (aiFailedCount > 0) {
+        warnings.push(
+          `ИИ не обработал ${aiFailedCount} из ${enrichedVacancies.length} вакансий: ${firstAiError}`
+        );
+      }
+      if (aiEmptyCount > 0) {
+        const sample = emptyTitles.length > 0 ? ` (${emptyTitles.join(', ')}${aiEmptyCount > 3 ? '…' : ''})` : '';
+        warnings.push(
+          `ИИ не вернул ключевых слов для ${aiEmptyCount} вакансий${sample} — можно повторить разбор или проверить описания во вкладке «По вакансиям».`
+        );
       }
 
       sendEvent({
@@ -345,6 +435,9 @@ async function startServer() {
           searchedCount: primaryEntries.length,
           similarCount: similarAddedCount,
           skippedCount,
+          unrecognizedCount,
+          aiFailedCount,
+          aiEmptyCount,
         },
       });
     } catch (err) {
@@ -358,6 +451,124 @@ async function startServer() {
           : 'Произошла непредвиденная ошибка при сборе вакансий.';
       const code = err instanceof HhApiError ? err.code : 'INTERNAL_ERROR';
       sendEvent({ type: 'error', message, code });
+    } finally {
+      if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  });
+
+  app.post('/api/analyze/extract', async (req, res) => {
+    const rawItems = (
+      req.body as {
+        vacancies?: Array<{ id?: string; title?: string; descriptionText?: string }>;
+      }
+    )?.vacancies;
+
+    if (!Array.isArray(rawItems) || rawItems.length === 0) {
+      res.status(400).json({ error: 'Передайте список вакансий для повторного ИИ-разбора.' });
+      return;
+    }
+
+    if (rawItems.length > 100) {
+      res.status(400).json({ error: 'За один раз можно переанализировать до 100 вакансий.' });
+      return;
+    }
+
+    const inputs = rawItems
+      .map((item) => ({
+        id: String(item.id || '').trim(),
+        title: String(item.title || '').trim() || 'Вакансия',
+        descriptionText: String(item.descriptionText || ''),
+      }))
+      .filter((item) => item.id.length > 0);
+
+    try {
+      const outcome = await extractKeywordsForVacancies(inputs);
+      res.json({
+        keywordsById: Object.fromEntries(outcome.keywordsById.entries()),
+        failedIds: Object.fromEntries(outcome.failedIds.entries()),
+        emptyIds: Array.from(outcome.emptyIds),
+        cachedCount: outcome.cachedCount,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Ошибка ИИ-анализа.';
+      res.status(502).json({ error: message });
+    }
+  });
+
+  app.post('/api/analyze/extract-stream', async (req, res) => {
+    const rawItems = (
+      req.body as {
+        vacancies?: Array<{ id?: string; title?: string; descriptionText?: string }>;
+      }
+    )?.vacancies;
+
+    if (!Array.isArray(rawItems) || rawItems.length === 0) {
+      res.status(400).json({ error: 'Передайте список вакансий для повторного ИИ-разбора.' });
+      return;
+    }
+
+    if (rawItems.length > 100) {
+      res.status(400).json({ error: 'За один раз можно переанализировать до 100 вакансий.' });
+      return;
+    }
+
+    const inputs = rawItems
+      .map((item) => ({
+        id: String(item.id || '').trim(),
+        title: String(item.title || '').trim() || 'Вакансия',
+        descriptionText: String(item.descriptionText || ''),
+      }))
+      .filter((item) => item.id.length > 0);
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+
+    const abortController = new AbortController();
+    let closed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        closed = true;
+        abortController.abort();
+      }
+    });
+
+    const writeEvent = (payload: Record<string, unknown>) => {
+      if (closed || res.writableEnded) return;
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    try {
+      const outcome = await extractKeywordsForVacancies(
+        inputs,
+        (info) => {
+          writeEvent({
+            type: 'progress',
+            message: info.message,
+            current: info.current,
+            total: info.total,
+          });
+        },
+        abortController.signal
+      );
+
+      writeEvent({
+        type: 'complete',
+        keywordsById: Object.fromEntries(outcome.keywordsById.entries()),
+        failedIds: Object.fromEntries(outcome.failedIds.entries()),
+        emptyIds: Array.from(outcome.emptyIds),
+        cachedCount: outcome.cachedCount,
+      });
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError' || closed) {
+        res.end();
+        return;
+      }
+      const message = err instanceof Error ? err.message : 'Ошибка повторного ИИ-разбора.';
+      writeEvent({ type: 'error', message });
     } finally {
       if (!res.writableEnded) {
         res.end();
@@ -426,7 +637,7 @@ async function startServer() {
     }
 
     try {
-      const extractedMap = await extractKeywordsForVacancies(
+      const outcome = await extractKeywordsForVacancies(
         sanitized.map((v) => ({
           id: v.id,
           title: v.title,
@@ -434,10 +645,18 @@ async function startServer() {
         }))
       );
 
-      const enriched = sanitized.map((v) => ({
-        ...v,
-        extractedKeywords: extractedMap.get(v.id) ?? [],
-      }));
+      const enriched: VacancyRecord[] = sanitized.map((v) => {
+        const failedMsg = outcome.failedIds.get(v.id);
+        if (failedMsg) {
+          return { ...v, extractedKeywords: [], aiStatus: 'failed', aiError: failedMsg };
+        }
+        const extracted = outcome.keywordsById.get(v.id) ?? [];
+        return {
+          ...v,
+          extractedKeywords: extracted,
+          aiStatus: extracted.length > 0 ? 'ok' : 'empty',
+        };
+      });
 
       res.json({ vacancies: enriched });
     } catch (err) {

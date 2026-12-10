@@ -1,5 +1,7 @@
 export type VacancySource = 'search' | 'url' | 'similar' | 'manual';
 
+export type VacancyAiStatus = 'ok' | 'empty' | 'failed';
+
 export interface VacancyRecord {
   id: string;
   title: string;
@@ -15,6 +17,8 @@ export interface VacancyRecord {
   descriptionText: string;
   hhTags: string[];
   extractedKeywords: string[];
+  aiStatus?: VacancyAiStatus;
+  aiError?: string;
 }
 
 export interface AreaOption {
@@ -68,6 +72,9 @@ export type CollectStreamEvent =
         searchedCount: number;
         similarCount: number;
         skippedCount: number;
+        unrecognizedCount: number;
+        aiFailedCount: number;
+        aiEmptyCount: number;
       };
     }
   | {

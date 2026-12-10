@@ -6,6 +6,7 @@ import {
   EyeOff,
   FileSpreadsheet,
   Info,
+  RefreshCw,
   RotateCcw,
   Search,
   X,
@@ -24,7 +25,12 @@ import {
   computeSkillComparison,
   normalizeSkillKey,
 } from './utils/analytics';
-import { analyzeManualVacancies, fetchAreas, streamCollectVacancies } from './utils/api';
+import {
+  analyzeManualVacancies,
+  fetchAreas,
+  streamCollectVacancies,
+  streamRetryAiExtraction,
+} from './utils/api';
 import { buildClipboardTsv, exportToCsv, exportToXlsx } from './utils/exportUtils';
 import {
   loadSessions,
@@ -92,13 +98,15 @@ export default function App() {
   const [stopWordsList, setStopWordsList] = useState<string[]>(() => loadStopWords());
   const [showStopWordsPanel, setShowStopWordsPanel] = useState(false);
 
-  // Workspace filtering
+  // Workspace filtering & export scope (exports default to all collected data)
   const [tableSearch, setTableSearch] = useState('');
   const [minCount, setMinCount] = useState<number>(1);
+  const [exportScope, setExportScope] = useState<'all' | 'filtered'>('all');
   const [selectedSkill, setSelectedSkill] = useState<SelectedSkillContext | null>(null);
 
   // Streaming & feedback state
   const [isRunning, setIsRunning] = useState(false);
+  const [isRetryingAi, setIsRetryingAi] = useState(false);
   const [progress, setProgress] = useState<ProgressState | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -144,6 +152,19 @@ export default function App() {
 
   const stopWordsSet = useMemo(() => new Set(stopWordsList), [stopWordsList]);
 
+  const emptyStopWords = useMemo(() => new Set<string>(), []);
+
+  // Unfiltered full dataset stats (used for exports by default so screen filters never truncate output)
+  const allTextStats = useMemo(
+    () => aggregateSkills(vacancies, 'extractedKeywords', emptyStopWords, 1, ''),
+    [vacancies, emptyStopWords]
+  );
+
+  const allTagStats = useMemo(
+    () => aggregateSkills(vacancies, 'hhTags', emptyStopWords, 1, ''),
+    [vacancies, emptyStopWords]
+  );
+
   const textStats = useMemo(
     () => aggregateSkills(vacancies, 'extractedKeywords', stopWordsSet, minCount, tableSearch),
     [vacancies, stopWordsSet, minCount, tableSearch]
@@ -154,10 +175,35 @@ export default function App() {
     [vacancies, stopWordsSet, minCount, tableSearch]
   );
 
+  const hasActiveFilters =
+    tableSearch.trim() !== '' || minCount > 1 || stopWordsList.length > 0;
+
+  const exportTextStats =
+    exportScope === 'filtered' && hasActiveFilters ? textStats : allTextStats;
+  const exportTagStats =
+    exportScope === 'filtered' && hasActiveFilters ? tagStats : allTagStats;
+  const exportScopeLabel =
+    exportScope === 'filtered' && hasActiveFilters ? 'по фильтру' : 'все данные';
+
   const comparison = useMemo(
     () => computeSkillComparison(textStats, tagStats),
     [textStats, tagStats]
   );
+
+  const aiIssueStats = useMemo(() => {
+    const failed: VacancyRecord[] = [];
+    const empty: VacancyRecord[] = [];
+    for (const v of vacancies) {
+      if (v.aiStatus === 'failed') failed.push(v);
+      else if (v.aiStatus === 'empty') empty.push(v);
+    }
+    return {
+      failed,
+      empty,
+      total: failed.length + empty.length,
+      all: [...failed, ...empty],
+    };
+  }, [vacancies]);
 
   const sourceBreakdown = useMemo(() => {
     let primary = 0;
@@ -340,11 +386,133 @@ export default function App() {
     setStopWordsList((prev) => prev.filter((w) => w !== normalized));
   };
 
+  const handleRetryAiExtraction = async () => {
+    if (!activeSession || aiIssueStats.total === 0 || isRetryingAi || isRunning) return;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setIsRetryingAi(true);
+    setIsRunning(true);
+    setErrorBanner(null);
+    setProgress({
+      stage: 'ai',
+      message: `Запуск повторного ИИ-разбора для ${aiIssueStats.total} вак.…`,
+      current: 0,
+      total: 1,
+    });
+
+    try {
+      const result = await streamRetryAiExtraction(
+        aiIssueStats.all.map((v) => ({
+          id: v.id,
+          title: v.title,
+          descriptionText: v.descriptionText,
+        })),
+        (info) => {
+          setProgress({
+            stage: 'ai',
+            message: info.message,
+            current: info.current,
+            total: info.total,
+          });
+        },
+        controller.signal
+      );
+
+      let resolvedCount = 0;
+      const targetSessionId = activeSession.id;
+
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.id !== targetSessionId) return s;
+
+          const updatedVacancies = s.vacancies.map((v) => {
+            if (v.aiStatus !== 'failed' && v.aiStatus !== 'empty') return v;
+            const keywords = result.keywordsById[v.id] ?? [];
+            const failMsg = result.failedIds[v.id];
+
+            if (keywords.length > 0) {
+              resolvedCount += 1;
+              return {
+                ...v,
+                extractedKeywords: keywords,
+                aiStatus: 'ok' as const,
+                aiError: undefined,
+              };
+            }
+            if (failMsg) {
+              return {
+                ...v,
+                extractedKeywords: [],
+                aiStatus: 'failed' as const,
+                aiError: failMsg,
+              };
+            }
+            return {
+              ...v,
+              extractedKeywords: [],
+              aiStatus: 'empty' as const,
+              aiError: undefined,
+            };
+          });
+
+          const remainingFailedItems = updatedVacancies.filter((v) => v.aiStatus === 'failed');
+          const remainingFailed = remainingFailedItems.length;
+          const firstRemainingError = remainingFailedItems.find((v) => v.aiError)?.aiError;
+          const remainingEmpty = updatedVacancies.filter((v) => v.aiStatus === 'empty').length;
+          const cleanedWarnings = s.warnings.filter(
+            (w) =>
+              !w.startsWith('Ошибка Gemini') &&
+              !w.startsWith('ИИ не обработал') &&
+              !w.startsWith('ИИ не вернул')
+          );
+
+          if (remainingFailed > 0) {
+            cleanedWarnings.push(
+              `ИИ не обработал ${remainingFailed} из ${updatedVacancies.length} вакансий при повторном разборе${
+                firstRemainingError ? `: ${firstRemainingError}` : '.'
+              }`
+            );
+          }
+          if (remainingEmpty > 0) {
+            cleanedWarnings.push(
+              `ИИ не вернул ключевых слов для ${remainingEmpty} вакансий.`
+            );
+          }
+
+          return {
+            ...s,
+            vacancies: updatedVacancies,
+            warnings: cleanedWarnings,
+          };
+        })
+      );
+
+      if (resolvedCount > 0) {
+        showToast(`ИИ-разбор дополнен: обработано вакансий ${resolvedCount}`);
+      } else {
+        showToast('Повторный разбор завершён, но новые навыки не получены');
+      }
+    } catch (err) {
+      if ((err as Error)?.name !== 'AbortError') {
+        setErrorBanner(
+          err instanceof Error ? err.message : 'Не удалось повторить ИИ-разбор.'
+        );
+      }
+    } finally {
+      setIsRetryingAi(false);
+      setIsRunning(false);
+      setProgress(null);
+      abortRef.current = null;
+    }
+  };
+
   const handleExportXlsx = async () => {
     if (!activeSession || vacancies.length === 0) return;
     try {
-      await exportToXlsx(activeSession.label, textStats, tagStats, vacancies);
-      showToast('Файл Excel (.xlsx) скачан');
+      await exportToXlsx(activeSession.label, exportTextStats, exportTagStats, vacancies);
+      showToast(`Файл Excel (.xlsx) скачан (${exportScopeLabel})`);
     } catch {
       setErrorBanner('Не удалось сформировать файл Excel. Попробуйте выгрузку в CSV.');
     }
@@ -352,19 +520,19 @@ export default function App() {
 
   const handleExportCsv = () => {
     if (!activeSession || vacancies.length === 0) return;
-    exportToCsv(activeSession.label, textStats, tagStats);
-    showToast('Файл CSV (UTF-8) скачан');
+    exportToCsv(activeSession.label, exportTextStats, exportTagStats);
+    showToast(`Файл CSV (UTF-8) скачан (${exportScopeLabel})`);
   };
 
   const handleCopyTsv = async (includeCounts: boolean) => {
     if (vacancies.length === 0) return;
-    const tsv = buildClipboardTsv(textStats, tagStats, includeCounts);
+    const tsv = buildClipboardTsv(exportTextStats, exportTagStats, includeCounts);
     try {
       await navigator.clipboard.writeText(tsv);
       showToast(
         includeCounts
-          ? 'Таблица с частотами скопирована для Excel / Google Таблиц'
-          : 'Два столбца скопированы в буфер обмена'
+          ? `Таблица с частотами скопирована (${exportScopeLabel})`
+          : `Два столбца скопированы (${exportScopeLabel})`
       );
     } catch {
       setErrorBanner('Браузер запретил доступ к буферу обмена. Используйте экспорт в Excel или CSV.');
@@ -541,6 +709,62 @@ export default function App() {
               </div>
             )}
 
+            {/* Actionable AI Issue Banner (preserves collected hh.ru tags & allows targeted retry) */}
+            {activeSession && aiIssueStats.total > 0 && !isRunning && (
+              <div
+                role="status"
+                className={`bg-white border rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-3 ${
+                  aiIssueStats.failed.length > 0 ? 'border-[#FECACA]' : 'border-[#FDE68A]'
+                }`}
+              >
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                  <AlertCircle
+                    className={`w-4 h-4 shrink-0 mt-0.5 ${
+                      aiIssueStats.failed.length > 0 ? 'text-[#DC2626]' : 'text-[#D97706]'
+                    }`}
+                  />
+                  <div className="text-xs leading-relaxed">
+                    <div className="font-medium text-[#0F172A]">
+                      {aiIssueStats.failed.length > 0
+                        ? `Неполный ИИ-разбор: ошибка для ${aiIssueStats.failed.length} вак.${
+                            aiIssueStats.empty.length > 0
+                              ? `, без слов — ${aiIssueStats.empty.length} вак.`
+                              : ''
+                          }`
+                        : `ИИ не вернул ключевые слова для ${aiIssueStats.empty.length} вак.`}
+                    </div>
+                    <p className="text-[#475569] mt-0.5">
+                      Все скачанные вакансии и официальные теги hh.ru (Столбец 2) сохранены. Можно повторить ИИ-анализ только для проблемных позиций без повторного запроса к hh.ru.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('vacancies')}
+                    className="px-2.5 py-1.5 text-xs font-medium text-[#475569] hover:text-[#0F172A] bg-[#F8FAFC] border border-[#E2E8F0] rounded-md whitespace-nowrap transition-colors cursor-pointer"
+                  >
+                    Смотреть список
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isRetryingAi}
+                    onClick={handleRetryAiExtraction}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#0F172A] hover:bg-[#1E293B] disabled:opacity-60 rounded-md whitespace-nowrap transition-colors cursor-pointer"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${isRetryingAi ? 'animate-spin' : ''}`}
+                    />
+                    <span>
+                      {isRetryingAi
+                        ? 'Повторный разбор…'
+                        : `Повторить ИИ-разбор (${aiIssueStats.total})`}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Warnings from collection run */}
             {activeSession && activeSession.warnings.length > 0 && !isRunning && (
               <div className="bg-white border border-[#E2E8F0] rounded-lg px-4 py-3 flex items-start gap-2.5 text-xs text-[#475569]">
@@ -661,6 +885,11 @@ export default function App() {
                       </div>
                       <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#D61F2C]">
                         {textStats.length}
+                        {hasActiveFilters && textStats.length !== allTextStats.length && (
+                          <span className="text-xs font-normal text-[#94A3B8] ml-1.5">
+                            из {allTextStats.length}
+                          </span>
+                        )}
                       </div>
                     </div>
                     <div className="px-5 py-3.5">
@@ -669,6 +898,11 @@ export default function App() {
                       </div>
                       <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#1D4ED8]">
                         {tagStats.length}
+                        {hasActiveFilters && tagStats.length !== allTagStats.length && (
+                          <span className="text-xs font-normal text-[#94A3B8] ml-1.5">
+                            из {allTagStats.length}
+                          </span>
+                        )}
                       </div>
                     </div>
                     <div className="px-5 py-3.5">
@@ -741,11 +975,40 @@ export default function App() {
 
                   {/* Secondary Export Controls */}
                   <div className="flex flex-wrap items-center gap-2">
+                    {hasActiveFilters && (
+                      <div
+                        className="flex items-center gap-1 p-0.5 bg-[#E2E8F0]/70 rounded-md"
+                        title="Фильтры экрана по умолчанию не урезают выгрузку"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setExportScope('all')}
+                          className={`px-2 py-1 text-[11px] font-medium rounded whitespace-nowrap transition-colors cursor-pointer ${
+                            exportScope === 'all'
+                              ? 'bg-white text-[#0F172A] shadow-xs'
+                              : 'text-[#475569] hover:text-[#0F172A]'
+                          }`}
+                        >
+                          Выгрузка: все
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setExportScope('filtered')}
+                          className={`px-2 py-1 text-[11px] font-medium rounded whitespace-nowrap transition-colors cursor-pointer ${
+                            exportScope === 'filtered'
+                              ? 'bg-white text-[#0F172A] shadow-xs'
+                              : 'text-[#475569] hover:text-[#0F172A]'
+                          }`}
+                        >
+                          По фильтру
+                        </button>
+                      </div>
+                    )}
                     <button
                       type="button"
                       onClick={() => handleCopyTsv(false)}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0F172A] bg-white border border-[#E2E8F0] hover:bg-[#F1F5F9] rounded-md whitespace-nowrap transition-colors cursor-pointer"
-                      title="Скопировать два столбца (слово из текста и тег hh.ru) для вставки в Excel / Google Таблицы"
+                      title={`Скопировать два столбца (${exportScopeLabel}) для вставки в Excel / Google Таблицы`}
                     >
                       <Copy className="w-3.5 h-3.5" />
                       <span>Копировать 2 столбца</span>

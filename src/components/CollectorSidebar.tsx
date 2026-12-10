@@ -231,8 +231,7 @@ export function CollectorSidebar({
   const estimatedTotalWithSimilar = useMemo(() => {
     const base = inputMode === 'urls' ? Math.max(recognizedUrlCount, 1) : limit;
     if (!includeSimilar) return base;
-    const expandedParents = Math.min(base, 6);
-    return Math.min(60, base + expandedParents * similarPerVacancy);
+    return Math.min(100, base + base * similarPerVacancy);
   }, [inputMode, recognizedUrlCount, limit, includeSimilar, similarPerVacancy]);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -630,7 +629,7 @@ export function CollectorSidebar({
                   Добирать похожие вакансии
                 </span>
                 <span className="block text-[11px] text-[#64748B] mt-0.5 leading-snug">
-                  К первым найденным вакансиям добавятся похожие предложения с той же ролью и навыками.
+                  Для каждой найденной вакансии подтянутся похожие предложения из блока «Похожие вакансии» hh.ru (до 100 вакансий всего).
                 </span>
               </span>
             </label>
