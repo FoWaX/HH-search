@@ -1,0 +1,96 @@
+export type VacancySource = 'search' | 'url' | 'similar' | 'manual';
+
+export interface VacancyRecord {
+  id: string;
+  title: string;
+  company: string;
+  areaName: string;
+  salaryText: string;
+  experience: string;
+  schedule: string;
+  publishedAt: string;
+  url: string;
+  source: VacancySource;
+  sourceParentId?: string;
+  descriptionText: string;
+  hhTags: string[];
+  extractedKeywords: string[];
+}
+
+export interface AreaOption {
+  id: string;
+  name: string;
+  parentName?: string;
+}
+
+export interface SuggestItem {
+  text: string;
+  kind: 'position' | 'keyword';
+}
+
+export interface CollectRequest {
+  mode: 'search' | 'urls';
+  query?: string;
+  areaIds?: string[];
+  experience?: string;
+  remoteOnly?: boolean;
+  limit: number;
+  includeSimilar: boolean;
+  similarPerVacancy: number;
+  urlsText?: string;
+}
+
+export interface ManualVacancyInput {
+  title: string;
+  company?: string;
+  url?: string;
+  descriptionText: string;
+  hhTags: string[];
+}
+
+export type CollectStreamEvent =
+  | {
+      type: 'progress';
+      stage: 'search' | 'details' | 'similar' | 'ai';
+      message: string;
+      current: number;
+      total: number;
+    }
+  | {
+      type: 'warning';
+      message: string;
+    }
+  | {
+      type: 'complete';
+      vacancies: VacancyRecord[];
+      warnings: string[];
+      meta: {
+        searchedCount: number;
+        similarCount: number;
+        skippedCount: number;
+      };
+    }
+  | {
+      type: 'error';
+      message: string;
+      code?: string;
+    };
+
+export interface SkillStat {
+  normalized: string;
+  label: string;
+  count: number;
+  percent: number;
+  vacancyIds: string[];
+}
+
+export interface AnalysisSession {
+  id: string;
+  createdAt: string;
+  label: string;
+  mode: 'search' | 'urls' | 'manual';
+  vacancies: VacancyRecord[];
+  warnings: string[];
+}
+
+export type WorkspaceTab = 'summary' | 'vacancies' | 'comparison';

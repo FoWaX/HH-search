@@ -1,0 +1,8 @@
+{
+  "name": "ВакансияСкан",
+  "description": "Анализатор ключевых навыков и тегов вакансий hh.ru с ИИ-извлечением требований и экспортом в Excel и CSV.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

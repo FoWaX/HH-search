@@ -1,0 +1,889 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  Check,
+  Copy,
+  EyeOff,
+  FileSpreadsheet,
+  Info,
+  RotateCcw,
+  Search,
+  X,
+} from 'lucide-react';
+import type {
+  AnalysisSession,
+  AreaOption,
+  CollectRequest,
+  ManualVacancyInput,
+  SkillStat,
+  VacancyRecord,
+  WorkspaceTab,
+} from './types';
+import {
+  aggregateSkills,
+  computeSkillComparison,
+  normalizeSkillKey,
+} from './utils/analytics';
+import { analyzeManualVacancies, fetchAreas, streamCollectVacancies } from './utils/api';
+import { buildClipboardTsv, exportToCsv, exportToXlsx } from './utils/exportUtils';
+import {
+  loadSessions,
+  loadStopWords,
+  saveSessions,
+  saveStopWords,
+} from './utils/storage';
+import { TopHeader } from './components/TopHeader';
+import {
+  CollectorSidebar,
+  type SidebarInputMode,
+} from './components/CollectorSidebar';
+import { SummaryTwoColumnTable } from './components/SummaryTwoColumnTable';
+import { VacanciesTable } from './components/VacanciesTable';
+import { ComparisonView } from './components/ComparisonView';
+import {
+  SkillContextDrawer,
+  type SelectedSkillContext,
+} from './components/SkillContextDrawer';
+
+const FALLBACK_AREAS: AreaOption[] = [
+  { id: '113', name: 'Россия (вся)' },
+  { id: '1', name: 'Москва' },
+  { id: '2', name: 'Санкт-Петербург' },
+  { id: '3', name: 'Екатеринбург' },
+  { id: '4', name: 'Новосибирск' },
+  { id: '88', name: 'Казань' },
+];
+
+const QUICK_EXAMPLES = [
+  { query: 'Продуктовый аналитик', areaIds: ['1'], label: 'Продуктовый аналитик · Москва' },
+  { query: 'Frontend разработчик React', areaIds: ['113'], label: 'Frontend React · Россия' },
+  { query: 'Менеджер проектов IT', areaIds: ['1', '2'], label: 'Менеджер проектов · Москва и СПб' },
+];
+
+interface ProgressState {
+  stage: 'search' | 'details' | 'similar' | 'ai';
+  message: string;
+  current: number;
+  total: number;
+}
+
+export default function App() {
+  const [areas, setAreas] = useState<AreaOption[]>(FALLBACK_AREAS);
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('summary');
+  const [sidebarMobileOpen, setSidebarMobileOpen] = useState(false);
+
+  // Sidebar collector form state
+  const [inputMode, setInputMode] = useState<SidebarInputMode>('search');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [areaIds, setAreaIds] = useState<string[]>(['113']);
+  const [experience, setExperience] = useState('');
+  const [remoteOnly, setRemoteOnly] = useState(false);
+  const [limit, setLimit] = useState(15);
+  const [includeSimilar, setIncludeSimilar] = useState(true);
+  const [similarPerVacancy, setSimilarPerVacancy] = useState(3);
+  const [urlsText, setUrlsText] = useState('');
+
+  // Sessions & persisted stop-words
+  const [sessions, setSessions] = useState<AnalysisSession[]>(() => loadSessions());
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(() => {
+    const existing = loadSessions();
+    return existing[0]?.id ?? null;
+  });
+  const [stopWordsList, setStopWordsList] = useState<string[]>(() => loadStopWords());
+  const [showStopWordsPanel, setShowStopWordsPanel] = useState(false);
+
+  // Workspace filtering
+  const [tableSearch, setTableSearch] = useState('');
+  const [minCount, setMinCount] = useState<number>(1);
+  const [selectedSkill, setSelectedSkill] = useState<SelectedSkillContext | null>(null);
+
+  // Streaming & feedback state
+  const [isRunning, setIsRunning] = useState(false);
+  const [progress, setProgress] = useState<ProgressState | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetchAreas()
+      .then((loaded) => {
+        if (active && loaded.length > 0) {
+          setAreas(loaded);
+        }
+      })
+      .catch(() => {
+        // Fallback list is already populated
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    saveSessions(sessions);
+  }, [sessions]);
+
+  useEffect(() => {
+    saveStopWords(stopWordsList);
+  }, [stopWordsList]);
+
+  const showToast = (msg: string) => {
+    setToastMessage(msg);
+    window.setTimeout(() => {
+      setToastMessage((prev) => (prev === msg ? null : prev));
+    }, 3000);
+  };
+
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.id === activeSessionId) ?? null,
+    [sessions, activeSessionId]
+  );
+
+  const vacancies = activeSession?.vacancies ?? [];
+
+  const stopWordsSet = useMemo(() => new Set(stopWordsList), [stopWordsList]);
+
+  const textStats = useMemo(
+    () => aggregateSkills(vacancies, 'extractedKeywords', stopWordsSet, minCount, tableSearch),
+    [vacancies, stopWordsSet, minCount, tableSearch]
+  );
+
+  const tagStats = useMemo(
+    () => aggregateSkills(vacancies, 'hhTags', stopWordsSet, minCount, tableSearch),
+    [vacancies, stopWordsSet, minCount, tableSearch]
+  );
+
+  const comparison = useMemo(
+    () => computeSkillComparison(textStats, tagStats),
+    [textStats, tagStats]
+  );
+
+  const sourceBreakdown = useMemo(() => {
+    let primary = 0;
+    let similar = 0;
+    let manual = 0;
+    for (const v of vacancies) {
+      if (v.source === 'similar') similar += 1;
+      else if (v.source === 'manual') manual += 1;
+      else primary += 1;
+    }
+    return { primary, similar, manual };
+  }, [vacancies]);
+
+  const handleStartCollect = async (req: CollectRequest) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setIsRunning(true);
+    setErrorBanner(null);
+    setSelectedSkill(null);
+    setProgress({
+      stage: 'search',
+      message: 'Подключение к API hh.ru…',
+      current: 0,
+      total: req.limit,
+    });
+
+    const selectedAreaNames = (req.areaIds ?? [])
+      .map((id) => areas.find((a) => a.id === id)?.name)
+      .filter((name): name is string => Boolean(name));
+    const areaSummary =
+      selectedAreaNames.length === 0
+        ? ''
+        : selectedAreaNames.length <= 2
+        ? selectedAreaNames.join(', ')
+        : `${selectedAreaNames[0]} и ещё ${selectedAreaNames.length - 1}`;
+    const sessionLabel =
+      req.mode === 'search'
+        ? `${req.query}${areaSummary ? ` · ${areaSummary}` : ''}`
+        : `Ссылки hh.ru (${req.limit})`;
+
+    const liveWarnings: string[] = [];
+
+    try {
+      await streamCollectVacancies(
+        req,
+        (event) => {
+          if (event.type === 'progress') {
+            setProgress({
+              stage: event.stage,
+              message: event.message,
+              current: event.current,
+              total: event.total,
+            });
+          } else if (event.type === 'warning') {
+            liveWarnings.push(event.message);
+          } else if (event.type === 'error') {
+            setErrorBanner(event.message);
+          } else if (event.type === 'complete') {
+            const newSession: AnalysisSession = {
+              id: `sess-${Date.now()}`,
+              createdAt: new Date().toISOString(),
+              label: sessionLabel,
+              mode: req.mode,
+              vacancies: event.vacancies,
+              warnings: event.warnings.length > 0 ? event.warnings : liveWarnings,
+            };
+            setSessions((prev) => [newSession, ...prev].slice(0, 10));
+            setActiveSessionId(newSession.id);
+            setActiveTab('summary');
+            setMinCount(1);
+            setTableSearch('');
+            showToast(`Собрано и проанализировано вакансий: ${event.vacancies.length}`);
+          }
+        },
+        controller.signal
+      );
+    } catch (err) {
+      if ((err as Error)?.name !== 'AbortError') {
+        setErrorBanner(
+          err instanceof Error ? err.message : 'Не удалось завершить сбор данных.'
+        );
+      }
+    } finally {
+      setIsRunning(false);
+      setProgress(null);
+      abortRef.current = null;
+    }
+  };
+
+  const handleCancelCollect = () => {
+    abortRef.current?.abort();
+    setIsRunning(false);
+    setProgress(null);
+    showToast('Сбор остановлен');
+  };
+
+  const handleSubmitManual = async (
+    item: ManualVacancyInput,
+    appendToCurrent: boolean
+  ) => {
+    setIsRunning(true);
+    setErrorBanner(null);
+    setProgress({
+      stage: 'ai',
+      message: 'ИИ-извлечение ключевых навыков из вставленного текста…',
+      current: 0,
+      total: 1,
+    });
+
+    try {
+      const processed = await analyzeManualVacancies([item]);
+      if (processed.length === 0) {
+        setErrorBanner('Не удалось обработать текст вакансии.');
+        return;
+      }
+
+      if (appendToCurrent && activeSession) {
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === activeSession.id
+              ? { ...s, vacancies: [...s.vacancies, ...processed] }
+              : s
+          )
+        );
+        showToast('Вакансия добавлена в текущую таблицу');
+      } else {
+        const newSession: AnalysisSession = {
+          id: `sess-${Date.now()}`,
+          createdAt: new Date().toISOString(),
+          label: item.title || 'Ручной разбор вакансий',
+          mode: 'manual',
+          vacancies: processed,
+          warnings: [],
+        };
+        setSessions((prev) => [newSession, ...prev].slice(0, 10));
+        setActiveSessionId(newSession.id);
+        setActiveTab('summary');
+        showToast('Вакансия проанализирована');
+      }
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Ошибка ИИ-анализа текста.'
+      );
+    } finally {
+      setIsRunning(false);
+      setProgress(null);
+    }
+  };
+
+  const handleRemoveVacancy = (vacancyId: string) => {
+    if (!activeSession) return;
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.id === activeSession.id
+          ? { ...s, vacancies: s.vacancies.filter((v) => v.id !== vacancyId) }
+          : s
+      )
+    );
+    showToast('Вакансия исключена из выборки');
+  };
+
+  const handleDeleteSession = (id: string) => {
+    setSessions((prev) => {
+      const next = prev.filter((s) => s.id !== id);
+      if (activeSessionId === id) {
+        setActiveSessionId(next[0]?.id ?? null);
+      }
+      return next;
+    });
+  };
+
+  const handleHideStopWord = (normalized: string) => {
+    setStopWordsList((prev) => (prev.includes(normalized) ? prev : [...prev, normalized]));
+    showToast(`Скрыто в стоп-слова: ${normalized}`);
+  };
+
+  const handleRestoreStopWord = (normalized: string) => {
+    setStopWordsList((prev) => prev.filter((w) => w !== normalized));
+  };
+
+  const handleExportXlsx = async () => {
+    if (!activeSession || vacancies.length === 0) return;
+    try {
+      await exportToXlsx(activeSession.label, textStats, tagStats, vacancies);
+      showToast('Файл Excel (.xlsx) скачан');
+    } catch {
+      setErrorBanner('Не удалось сформировать файл Excel. Попробуйте выгрузку в CSV.');
+    }
+  };
+
+  const handleExportCsv = () => {
+    if (!activeSession || vacancies.length === 0) return;
+    exportToCsv(activeSession.label, textStats, tagStats);
+    showToast('Файл CSV (UTF-8) скачан');
+  };
+
+  const handleCopyTsv = async (includeCounts: boolean) => {
+    if (vacancies.length === 0) return;
+    const tsv = buildClipboardTsv(textStats, tagStats, includeCounts);
+    try {
+      await navigator.clipboard.writeText(tsv);
+      showToast(
+        includeCounts
+          ? 'Таблица с частотами скопирована для Excel / Google Таблиц'
+          : 'Два столбца скопированы в буфер обмена'
+      );
+    } catch {
+      setErrorBanner('Браузер запретил доступ к буферу обмена. Используйте экспорт в Excel или CSV.');
+    }
+  };
+
+  const handleSelectSkillFromTable = (stat: SkillStat, column: 'text' | 'tags') => {
+    setSelectedSkill({
+      label: stat.label,
+      normalized: stat.normalized,
+      column,
+    });
+  };
+
+  const handleSelectTermSimple = (label: string, column: 'text' | 'tags') => {
+    setSelectedSkill({
+      label,
+      normalized: normalizeSkillKey(label),
+      column,
+    });
+  };
+
+  const runQuickExample = (example: { query: string; areaIds: string[] }) => {
+    setInputMode('search');
+    setSearchQuery(example.query);
+    setAreaIds(example.areaIds);
+    handleStartCollect({
+      mode: 'search',
+      query: example.query,
+      areaIds: example.areaIds,
+      experience: '',
+      remoteOnly: false,
+      limit: 12,
+      includeSimilar: true,
+      similarPerVacancy: 2,
+    });
+  };
+
+  const progressRatio =
+    progress && progress.total > 0
+      ? Math.min(1, Math.max(0.05, progress.current / progress.total))
+      : 0.15;
+
+  return (
+    <div id="top" className="min-h-screen flex flex-col bg-[#F8FAFC] text-[#0F172A]">
+      <TopHeader
+        activeTab={activeTab}
+        onTabChange={setActiveTab}
+        canExport={vacancies.length > 0 && !isRunning}
+        onExportXlsx={handleExportXlsx}
+        onToggleSidebar={() => setSidebarMobileOpen(true)}
+        vacancyCount={vacancies.length}
+      />
+
+      {/* Mobile tab strip */}
+      <div className="md:hidden bg-white border-b border-[#E2E8F0] px-4 py-2 flex items-center gap-2 overflow-x-auto">
+        {(['summary', 'vacancies', 'comparison'] as WorkspaceTab[]).map((tab) => {
+          const labels: Record<WorkspaceTab, string> = {
+            summary: 'Сводная таблица',
+            vacancies: `По вакансиям (${vacancies.length})`,
+            comparison: 'Пересечения',
+          };
+          return (
+            <button
+              key={tab}
+              type="button"
+              onClick={() => setActiveTab(tab)}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap cursor-pointer ${
+                activeTab === tab
+                  ? 'bg-[#0F172A] text-white'
+                  : 'text-[#475569] bg-[#F1F5F9]'
+              }`}
+            >
+              {labels[tab]}
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="flex-1 flex min-h-0">
+        <CollectorSidebar
+          areas={areas}
+          isRunning={isRunning}
+          inputMode={inputMode}
+          onInputModeChange={setInputMode}
+          searchQuery={searchQuery}
+          onSearchQueryChange={setSearchQuery}
+          areaIds={areaIds}
+          onAreaIdsChange={setAreaIds}
+          experience={experience}
+          onExperienceChange={setExperience}
+          remoteOnly={remoteOnly}
+          onRemoteOnlyChange={setRemoteOnly}
+          limit={limit}
+          onLimitChange={setLimit}
+          includeSimilar={includeSimilar}
+          onIncludeSimilarChange={setIncludeSimilar}
+          similarPerVacancy={similarPerVacancy}
+          onSimilarPerVacancyChange={setSimilarPerVacancy}
+          urlsText={urlsText}
+          onUrlsTextChange={setUrlsText}
+          onStartCollect={handleStartCollect}
+          onCancelCollect={handleCancelCollect}
+          onSubmitManual={handleSubmitManual}
+          hasCurrentSession={Boolean(activeSession)}
+          sessions={sessions}
+          activeSessionId={activeSessionId}
+          onSelectSession={(id) => {
+            setActiveSessionId(id);
+            setSelectedSkill(null);
+            setErrorBanner(null);
+          }}
+          onDeleteSession={handleDeleteSession}
+          mobileOpen={sidebarMobileOpen}
+          onCloseMobile={() => setSidebarMobileOpen(false)}
+        />
+
+        <main className="flex-1 min-w-0 p-4 lg:p-6 overflow-y-auto">
+          <div className="max-w-[1280px] mx-auto space-y-5">
+            {/* Live Collection Progress Bar */}
+            {isRunning && progress && (
+              <section
+                aria-live="polite"
+                className="bg-white border border-[#E2E8F0] rounded-lg p-4"
+              >
+                <div className="flex items-center justify-between gap-4 mb-2.5">
+                  <div className="text-sm font-medium text-[#0F172A]">
+                    {progress.message}
+                  </div>
+                  <div className="font-mono text-xs tabular-nums text-[#475569] shrink-0">
+                    {progress.current} / {progress.total}
+                  </div>
+                </div>
+                <div className="h-1.5 w-full bg-[#F1F5F9] rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-[#D61F2C] origin-left transition-transform duration-200 ease-out"
+                    style={{ transform: `scaleX(${progressRatio})` }}
+                  />
+                </div>
+              </section>
+            )}
+
+            {/* Error Banner */}
+            {errorBanner && (
+              <div
+                role="alert"
+                className="bg-white border border-[#FECACA] rounded-lg p-4 flex items-start justify-between gap-4"
+              >
+                <div className="flex items-start gap-3">
+                  <AlertCircle className="w-4 h-4 text-[#DC2626] mt-0.5 shrink-0" />
+                  <div className="text-sm text-[#0F172A] leading-relaxed">
+                    <div className="font-medium text-[#DC2626]">Ошибка сбора данных</div>
+                    <p className="text-xs text-[#475569] mt-1">{errorBanner}</p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInputMode('manual');
+                        setSidebarMobileOpen(true);
+                      }}
+                      className="mt-2 text-xs font-medium text-[#0F172A] underline hover:text-[#D61F2C] cursor-pointer"
+                    >
+                      Перейти к добавлению текста вакансий вручную
+                    </button>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setErrorBanner(null)}
+                  aria-label="Скрыть ошибку"
+                  className="p-1 text-[#94A3B8] hover:text-[#0F172A] cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
+            {/* Warnings from collection run */}
+            {activeSession && activeSession.warnings.length > 0 && !isRunning && (
+              <div className="bg-white border border-[#E2E8F0] rounded-lg px-4 py-3 flex items-start gap-2.5 text-xs text-[#475569]">
+                <Info className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  {activeSession.warnings.map((w, idx) => (
+                    <div key={idx}>{w}</div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Loading Skeleton when first run has no active data yet */}
+            {isRunning && vacancies.length === 0 ? (
+              <LoadingTableSkeleton />
+            ) : vacancies.length === 0 ? (
+              /* Empty Zero-State */
+              <section className="bg-white border border-[#E2E8F0] rounded-lg p-8 lg:p-10">
+                <div className="max-w-2xl">
+                  <h1 className="font-display text-2xl lg:text-3xl font-bold tracking-tight text-[#0F172A] [text-wrap:balance]">
+                    Разбор ключевых навыков и тегов вакансий hh.ru
+                  </h1>
+                  <p className="mt-3 text-sm text-[#475569] leading-relaxed">
+                    Задайте поисковый запрос или вставьте ссылки на интересные вакансии в левой панели. Приложение соберёт сами позиции и похожие предложения, выделит ключевые слова из описаний в первый столбец, соберёт все официальные теги hh.ru во второй и подготовит таблицу для Excel.
+                  </p>
+                </div>
+
+                <div className="mt-8 grid grid-cols-1 md:grid-cols-3 gap-6 pt-6 border-t border-[#E2E8F0]">
+                  <div>
+                    <div className="font-mono text-xs text-[#64748B]">01</div>
+                    <h2 className="font-display text-sm font-bold text-[#0F172A] mt-1">
+                      Сбор с hh.ru + похожие
+                    </h2>
+                    <p className="mt-1.5 text-xs text-[#475569] leading-relaxed">
+                      Поиск по названию, городу и опыту либо загрузка по прямым ссылкам с автоматическим добором похожих вакансий.
+                    </p>
+                  </div>
+                  <div>
+                    <div className="font-mono text-xs text-[#64748B]">02</div>
+                    <h2 className="font-display text-sm font-bold text-[#0F172A] mt-1">
+                      Два чистых столбца
+                    </h2>
+                    <p className="mt-1.5 text-xs text-[#475569] leading-relaxed">
+                      Столбец 1 — ИИ-навыки из текста без HR-воды; Столбец 2 — все официальные теги ключевых навыков сайта с частотой.
+                    </p>
+                  </div>
+                  <div>
+                    <div className="font-mono text-xs text-[#64748B]">03</div>
+                    <h2 className="font-display text-sm font-bold text-[#0F172A] mt-1">
+                      Готовая таблица в Excel
+                    </h2>
+                    <p className="mt-1.5 text-xs text-[#475569] leading-relaxed">
+                      Выгрузка в многостраничный XLSX, CSV с кириллицей или копирование в буфер для вставки в Google Таблицы.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="mt-8 pt-6 border-t border-[#E2E8F0]">
+                  <div className="text-xs font-medium text-[#475569] mb-3">
+                    Быстрый старт на примере запроса:
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {QUICK_EXAMPLES.map((ex) => (
+                      <button
+                        key={ex.label}
+                        type="button"
+                        onClick={() => runQuickExample(ex)}
+                        className="px-3.5 py-2 text-xs font-medium text-[#0F172A] bg-[#F8FAFC] hover:bg-[#F1F5F9] border border-[#E2E8F0] rounded-md transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        {ex.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </section>
+            ) : (
+              /* Populated Analytical Workspace */
+              <>
+                {/* Session Header & 4-Column Flat KPI Strip */}
+                <section className="bg-white border border-[#E2E8F0] rounded-lg overflow-hidden">
+                  <div className="px-5 py-4 border-b border-[#E2E8F0] flex flex-wrap items-baseline justify-between gap-2">
+                    <div className="min-w-0">
+                      <h1 className="font-display text-lg font-bold text-[#0F172A] truncate">
+                        {activeSession?.label}
+                      </h1>
+                      <div className="text-xs text-[#64748B] mt-0.5">
+                        Базовых: {sourceBreakdown.primary}
+                        {sourceBreakdown.similar > 0
+                          ? ` · Похожих: ${sourceBreakdown.similar}`
+                          : ''}
+                        {sourceBreakdown.manual > 0
+                          ? ` · Вручную: ${sourceBreakdown.manual}`
+                          : ''}
+                      </div>
+                    </div>
+                    <div className="text-xs text-[#64748B] font-mono tabular-nums">
+                      {activeSession
+                        ? new Date(activeSession.createdAt).toLocaleString('ru-RU', {
+                            day: '2-digit',
+                            month: 'short',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })
+                        : ''}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 divide-x divide-[#E2E8F0]">
+                    <div className="px-5 py-3.5">
+                      <div className="text-xs text-[#64748B]">Обработано вакансий</div>
+                      <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#0F172A]">
+                        {vacancies.length}
+                      </div>
+                    </div>
+                    <div className="px-5 py-3.5">
+                      <div className="text-xs text-[#64748B]">
+                        Слов из текста (Столбец 1)
+                      </div>
+                      <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#D61F2C]">
+                        {textStats.length}
+                      </div>
+                    </div>
+                    <div className="px-5 py-3.5">
+                      <div className="text-xs text-[#64748B]">
+                        Тегов hh.ru (Столбец 2)
+                      </div>
+                      <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#1D4ED8]">
+                        {tagStats.length}
+                      </div>
+                    </div>
+                    <div className="px-5 py-3.5">
+                      <div className="text-xs text-[#64748B]">Совпадение столбцов</div>
+                      <div className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#0F172A]">
+                        {comparison.overlapRate}%
+                      </div>
+                    </div>
+                  </div>
+                </section>
+
+                {/* Filter & Secondary Export Toolbar */}
+                <section className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[260px]">
+                    <div className="relative flex-1 max-w-xs">
+                      <Search className="w-3.5 h-3.5 text-[#94A3B8] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={tableSearch}
+                        onChange={(e) => setTableSearch(e.target.value)}
+                        placeholder="Поиск по навыкам и вакансиям…"
+                        className="w-full pl-8 pr-8 py-1.5 text-xs bg-white border border-[#E2E8F0] rounded-md text-[#0F172A] placeholder:text-[#94A3B8] focus:outline-none focus:border-[#0F172A]"
+                      />
+                      {tableSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setTableSearch('')}
+                          aria-label="Очистить поиск"
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-[#94A3B8] hover:text-[#0F172A] cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+
+                    {activeTab !== 'vacancies' && (
+                      <div className="flex items-center gap-1 p-0.5 bg-[#E2E8F0]/70 rounded-md">
+                        {[
+                          { val: 1, label: 'Все' },
+                          { val: 2, label: 'От 2 вак.' },
+                          { val: 3, label: 'От 3+' },
+                        ].map((opt) => (
+                          <button
+                            key={opt.val}
+                            type="button"
+                            onClick={() => setMinCount(opt.val)}
+                            className={`px-2.5 py-1 text-xs font-medium rounded whitespace-nowrap transition-colors cursor-pointer ${
+                              minCount === opt.val
+                                ? 'bg-white text-[#0F172A] shadow-xs'
+                                : 'text-[#475569] hover:text-[#0F172A]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {stopWordsList.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowStopWordsPanel((v) => !v)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#475569] bg-white border border-[#E2E8F0] hover:border-[#CBD5E1] rounded-md whitespace-nowrap cursor-pointer"
+                      >
+                        <EyeOff className="w-3.5 h-3.5" />
+                        <span>Скрыто ({stopWordsList.length})</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Secondary Export Controls */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleCopyTsv(false)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0F172A] bg-white border border-[#E2E8F0] hover:bg-[#F1F5F9] rounded-md whitespace-nowrap transition-colors cursor-pointer"
+                      title="Скопировать два столбца (слово из текста и тег hh.ru) для вставки в Excel / Google Таблицы"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Копировать 2 столбца</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyTsv(true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0F172A] bg-white border border-[#E2E8F0] hover:bg-[#F1F5F9] rounded-md whitespace-nowrap transition-colors cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>С частотами</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportCsv}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0F172A] bg-white border border-[#E2E8F0] hover:bg-[#F1F5F9] rounded-md whitespace-nowrap transition-colors cursor-pointer"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5" />
+                      <span>CSV (UTF-8)</span>
+                    </button>
+                  </div>
+                </section>
+
+                {/* Stop-words management drawer (collapsible inline bar) */}
+                {showStopWordsPanel && stopWordsList.length > 0 && (
+                  <section className="bg-white border border-[#E2E8F0] rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-medium text-[#475569]">
+                        Скрытые стоп-слова:
+                      </span>
+                      {stopWordsList.map((word) => (
+                        <button
+                          key={word}
+                          type="button"
+                          onClick={() => handleRestoreStopWord(word)}
+                          title="Нажмите, чтобы вернуть слово в таблицу"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 bg-[#F1F5F9] hover:bg-[#E2E8F0] text-[#334155] rounded text-xs cursor-pointer"
+                        >
+                          <span>{word}</span>
+                          <X className="w-3 h-3 text-[#64748B]" />
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStopWordsList([]);
+                        setShowStopWordsPanel(false);
+                      }}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-[#475569] hover:text-[#0F172A] whitespace-nowrap cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Вернуть все</span>
+                    </button>
+                  </section>
+                )}
+
+                {/* Active Workspace View */}
+                {activeTab === 'summary' && (
+                  <SummaryTwoColumnTable
+                    textStats={textStats}
+                    tagStats={tagStats}
+                    totalVacancies={vacancies.length}
+                    selectedSkillKey={
+                      selectedSkill
+                        ? `${selectedSkill.column}:${selectedSkill.normalized}`
+                        : null
+                    }
+                    onSelectSkill={handleSelectSkillFromTable}
+                    onHideStopWord={handleHideStopWord}
+                  />
+                )}
+
+                {activeTab === 'vacancies' && (
+                  <VacanciesTable
+                    vacancies={vacancies}
+                    searchQuery={tableSearch}
+                    onSelectTerm={handleSelectTermSimple}
+                    onRemoveVacancy={handleRemoveVacancy}
+                  />
+                )}
+
+                {activeTab === 'comparison' && (
+                  <ComparisonView
+                    comparison={comparison}
+                    onSelectTerm={(label, normalized, column) =>
+                      setSelectedSkill({ label, normalized, column })
+                    }
+                  />
+                )}
+              </>
+            )}
+          </div>
+        </main>
+      </div>
+
+      {/* Skill Context Drawer */}
+      <SkillContextDrawer
+        selected={selectedSkill}
+        vacancies={vacancies}
+        onClose={() => setSelectedSkill(null)}
+        onHideStopWord={handleHideStopWord}
+      />
+
+      {/* Toast Notification */}
+      {toastMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-5 right-5 z-50 bg-[#0F172A] text-white px-4 py-2.5 rounded-md shadow-lg text-xs font-medium flex items-center gap-2"
+        >
+          <Check className="w-3.5 h-3.5 text-[#4ADE80] shrink-0" />
+          <span>{toastMessage}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function LoadingTableSkeleton() {
+  return (
+    <div className="bg-white border border-[#E2E8F0] rounded-lg overflow-hidden">
+      <div className="grid grid-cols-1 xl:grid-cols-2 divide-y xl:divide-y-0 xl:divide-x divide-[#E2E8F0]">
+        {[0, 1].map((col) => (
+          <div key={col} className="p-4 space-y-3">
+            <div className="h-4 w-56 bg-[#E2E8F0] rounded animate-pulse" />
+            <div className="space-y-2.5 pt-2">
+              {Array.from({ length: 8 }).map((_, idx) => (
+                <div key={idx} className="flex items-center justify-between gap-4 h-7">
+                  <div className="h-3.5 bg-[#F1F5F9] rounded w-44 animate-pulse" />
+                  <div className="h-2 bg-[#F1F5F9] rounded flex-1 max-w-[100px] animate-pulse" />
+                  <div className="h-3.5 bg-[#F1F5F9] rounded w-12 animate-pulse" />
+                </div>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
